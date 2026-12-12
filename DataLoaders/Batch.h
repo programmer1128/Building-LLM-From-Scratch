@@ -11,20 +11,24 @@
 // host-to-device (CUDA) memory transfers.
 struct Batch
 {
-     std::vector<uint32_t> input;
-     std::vector<uint32_t> target;
-     size_t batchSize = 0;
-     size_t sequenceLength = 0;
+      std::vector<uint32_t> input;
+      std::vector<uint32_t> target;
+      size_t batchSize = 0;
+      size_t sequenceLength = 0;
 
-     size_t numTokens() const noexcept
-     {
-         return input.size();
-     }
+      size_t numTokens() const noexcept
+      {
+          return input.size();
+      }
 
-     bool empty() const noexcept
-     {
-         return input.empty();
-     }
+      bool empty() const noexcept
+      {
+          return input.empty();
+      }
+
+      Batch()=default;
+
+
 };
 
 inline void printBatchMatrix(const std::vector<uint32_t>& vec,

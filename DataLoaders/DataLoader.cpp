@@ -4,6 +4,20 @@
 #include <optional>
 #include <algorithm>
 
+DataLoader::DataLoader(const std::vector<uint32_t>& tokenIDs, const DataLoaderConfig& config)
+    : max_len(config.sequenceLength),
+      stride(config.stride),
+      batchSize(config.batchSize),
+      cursor(0),
+      drop_last(config.dropLast),
+      shuffle(config.shuffle),
+      tokenIDs(tokenIDs),
+      rng_(config.seed)
+{
+     config.validate();
+     initialise_Start_Indices(tokenIDs.size());
+}
+
 void DataLoader::initialise_Start_Indices(size_t len)
 {
      startIndices.clear();
@@ -27,7 +41,7 @@ void DataLoader::initialise_Start_Indices(size_t len)
      reset();
 }
 
-std::optional<DataLoader::Batch> DataLoader::nextBatch()
+std::optional<Batch> DataLoader::nextBatch()
 {
      if(cursor>=startIndices.size())
      {
@@ -95,9 +109,12 @@ std::optional<DataLoader::Batch> DataLoader::nextBatch()
 
 void DataLoader::reset()
 {
-     //this method is used for shuffling the starting indices to ensure that every epoch, we get
-     //a new shuffled set of start indices for ensuring the entirety of data during the training
+     //this method resets cursor and (when shuffle is enabled) shuffles the starting indices
+     //to ensure a fresh ordering for the next epoch
 
      cursor=0;
-     std::shuffle(startIndices.begin(), startIndices.end(), rng_);
+     if (shuffle)
+     {
+         std::shuffle(startIndices.begin(), startIndices.end(), rng_);
+     }
 }

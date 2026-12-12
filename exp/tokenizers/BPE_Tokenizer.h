@@ -123,6 +123,11 @@ class BPETokenizer
 
       void display() const;
 
+      size_t vocabSize()
+      {
+           return this->vocabulary.size();
+      }
+
       std::vector<uint32_t> encode(std::string_view data, bool allowSpecial = true) const;
 
       std::string decode(const std::vector<uint32_t>& tokenIDs, bool skipSpecialTokens = false) const;

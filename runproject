@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BUILD_DIR="${ROOT_DIR}/build"
+
+USE_EIGEN=OFF
+USE_OPENNN=OFF
+USE_GTEST=OFF
+USE_OPENMP=OFF
+USE_BLAS=OFF
+USE_JSON=OFF
+STRICT_LIBS=ON
+
+BUILD_TYPE="Release"
+BUILD_ONLY=false
+TEST_ONLY=false
+CLEAN_BUILD=false
+LIST_LIBS=false
+APP_ARGS=()
+
+print_help() {
+    cat <<'EOF'
+Usage: ./runproject [library_ids...] [options] [-- app_args...]
+
+Library IDs (combine freely, e.g. `./runproject 1 3` or `./runproject all`):
+  1    Eigen3        (linear algebra, vectors/matrices)
+  2    OpenNN        (neural network library; optional external install)
+  3    GTest         (GoogleTest unit tests + CTest)
+  4    OpenMP        (multi-threaded CPU loops)
+  5    OpenBLAS/BLAS (accelerated matrix routines)
+  6    nlohmann_json (JSON manifests & configs)
+  all  Enable all libraries above (auto-skips uninstalled optional libs)
+
+Core libraries always auto-linked: Threads, Boost::headers, toml++
+
+Options:
+  -h, --help         Show this help message
+  -l, --list         Check which optional libraries are installed on this system
+  -b, --build-only   Configure and compile without executing the app
+  -t, --test-only    Enable GTest (3), build, and run CTest without running main app
+  -c, --clean        Remove build/ before configuring
+      --debug        Build with CMAKE_BUILD_TYPE=Debug
+      --release      Build with CMAKE_BUILD_TYPE=Release (default)
+      --relwithdeb   Build with CMAKE_BUILD_TYPE=RelWithDebInfo
+  --                 Pass remaining arguments directly to gpt_app
+
+Examples:
+  ./runproject                 # Light core build + run gpt_app
+  ./runproject 1               # Core + Eigen3, build + run gpt_app
+  ./runproject 1 3             # Core + Eigen3 + GTest, run tests + gpt_app
+  ./runproject 3 -t            # Build and run GTest suite only
+  ./runproject all -b          # Build with all available libraries
+EOF
+}
+
+check_installed_libs() {
+    echo "Core foundation (always linked):"
+    echo "  [OK] Threads"
+    if [[ -d /usr/include/boost || -d /usr/local/include/boost ]]; then
+        echo "  [OK] Boost::headers"
+    else
+        echo "  [??] Boost::headers (resolved via CMake)"
+    fi
+    if [[ -f /usr/include/toml++/toml.hpp || -f /usr/local/include/toml++/toml.hpp ]]; then
+        echo "  [OK] toml++"
+    else
+        echo "  [??] toml++ (resolved via CMake)"
+    fi
+    echo ""
+    echo "Optional libraries (toggle by ID):"
+    [[ -d /usr/include/eigen3 || -d /usr/local/include/eigen3 ]] \
+        && echo "  1: Eigen3         [installed]" || echo "  1: Eigen3         [missing]"
+    if ldconfig -p 2>/dev/null | grep -q libopennn || [[ -f /usr/include/opennn/opennn.h || -f /usr/local/include/opennn/opennn.h ]]; then
+        echo "  2: OpenNN         [installed]"
+    else
+        echo "  2: OpenNN         [not installed]"
+    fi
+    [[ -f /usr/include/gtest/gtest.h || -f /usr/local/include/gtest/gtest.h ]] \
+        && echo "  3: GTest          [installed]" || echo "  3: GTest          [missing]"
+    echo "  4: OpenMP         [GCC/Clang built-in check via CMake]"
+    if [[ -e /usr/lib64/libopenblas.so || -e /usr/lib/libopenblas.so || -e /usr/lib64/libflexiblas.so || -e /usr/lib/libflexiblas.so ]] \
+        || ldconfig -p 2>/dev/null | grep -qE "lib(openblas|flexiblas|blas)\.so"; then
+        echo "  5: OpenBLAS/BLAS  [installed]"
+    else
+        echo "  5: OpenBLAS/BLAS  [missing]"
+    fi
+    [[ -f /usr/include/nlohmann/json.hpp || -f /usr/local/include/nlohmann/json.hpp ]] \
+        && echo "  6: nlohmann_json  [installed]" || echo "  6: nlohmann_json  [missing]"
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        1) USE_EIGEN=ON ;;
+        2) USE_OPENNN=ON ;;
+        3) USE_GTEST=ON ;;
+        4) USE_OPENMP=ON ;;
+        5) USE_BLAS=ON ;;
+        6) USE_JSON=ON ;;
+        all)
+            USE_EIGEN=ON
+            USE_OPENNN=ON
+            USE_GTEST=ON
+            USE_OPENMP=ON
+            USE_BLAS=ON
+            USE_JSON=ON
+            STRICT_LIBS=OFF
+            ;;
+        -h|--help)
+            print_help
+            exit 0
+            ;;
+        -l|--list)
+            LIST_LIBS=true
+            ;;
+        -b|--build-only)
+            BUILD_ONLY=true
+            ;;
+        -t|--test-only)
+            TEST_ONLY=true
+            USE_GTEST=ON
+            ;;
+        -c|--clean)
+            CLEAN_BUILD=true
+            ;;
+        --debug)
+            BUILD_TYPE="Debug"
+            ;;
+        --release)
+            BUILD_TYPE="Release"
+            ;;
+        --relwithdeb)
+            BUILD_TYPE="RelWithDebInfo"
+            ;;
+        --)
+            shift
+            APP_ARGS=("$@")
+            break
+            ;;
+        *)
+            echo "Unknown option or library ID: '$1'" >&2
+            echo "Run './runproject --help' for valid options." >&2
+            exit 1
+            ;;
+    esac
+    shift
+done
+
+if $LIST_LIBS; then
+    check_installed_libs
+    exit 0
+fi
+
+# Clean stale build cache if requested or if build/ belonged to another source dir (e.g. testing/)
+if $CLEAN_BUILD && [[ -d "${BUILD_DIR}" ]]; then
+    echo "Cleaning ${BUILD_DIR}..."
+    rm -rf "${BUILD_DIR}"
+elif [[ -f "${BUILD_DIR}/CMakeCache.txt" ]]; then
+    CACHED_HOME="$(grep -m1 '^CMAKE_HOME_DIRECTORY:INTERNAL=' "${BUILD_DIR}/CMakeCache.txt" | cut -d= -f2- || true)"
+    if [[ -n "${CACHED_HOME}" && "${CACHED_HOME}" != "${ROOT_DIR}" ]]; then
+        echo "Detected stale CMake cache from '${CACHED_HOME}' in build/; resetting build/ for root CMakeLists.txt..."
+        rm -rf "${BUILD_DIR}"
+    fi
+fi
+
+GENERATOR_ARGS=()
+if command -v ninja >/dev/null 2>&1; then
+    GENERATOR_ARGS=(-G Ninja)
+fi
+
+cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}" \
+    "${GENERATOR_ARGS[@]}" \
+    -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
+    -DGPT_USE_EIGEN="${USE_EIGEN}" \
+    -DGPT_USE_OPENNN="${USE_OPENNN}" \
+    -DGPT_USE_GTEST="${USE_GTEST}" \
+    -DGPT_USE_OPENMP="${USE_OPENMP}" \
+    -DGPT_USE_BLAS="${USE_BLAS}" \
+    -DGPT_USE_JSON="${USE_JSON}" \
+    -DGPT_STRICT_LIBS="${STRICT_LIBS}"
+
+JOBS="$(nproc 2>/dev/null || echo 4)"
+cmake --build "${BUILD_DIR}" -j "${JOBS}"
+
+if [[ "${USE_GTEST}" == "ON" ]]; then
+    echo ""
+    echo "Running CTest suite..."
+    ctest --test-dir "${BUILD_DIR}" --output-on-failure
+fi
+
+if $BUILD_ONLY || $TEST_ONLY; then
+    exit 0
+fi
+
+APP_BIN="${BUILD_DIR}/bin/gpt_app"
+if [[ -x "${APP_BIN}" ]]; then
+    echo ""
+    echo "Running ${APP_BIN}..."
+    exec "${APP_BIN}" "${APP_ARGS[@]}"
+else
+    echo "Build succeeded (no gpt_app binary produced)."
+fi

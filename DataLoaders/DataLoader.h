@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Batch.h"
+#include "DataLoaderConfig.h"
 #include <vector>
 #include <cstdint>
 #include <optional>
@@ -16,10 +17,11 @@ class DataLoader
      size_t batchSize;
      size_t cursor;
      bool drop_last;
+     bool shuffle;
      const std::vector<uint32_t>& tokenIDs;
      std::vector<size_t> startIndices;
 
-     std::mt19937 rng_{std::random_device{}()};
+     std::mt19937_64 rng_;
 
      void initialise_Start_Indices(size_t len);
 
@@ -40,11 +42,16 @@ class DataLoader
       X is the input and Y is the output to be produced
       */
      DataLoader(const std::vector<uint32_t>& tokenIDs, size_t max_len, size_t stride, size_t batchSize,
-     bool drop_last=true):tokenIDs(tokenIDs)
+     bool drop_last=true):
+         max_len(max_len),
+         stride(stride),
+         batchSize(batchSize),
+         cursor(0),
+         drop_last(drop_last),
+         shuffle(true),
+         tokenIDs(tokenIDs),
+         rng_(std::random_device{}())
      {
-         this->max_len=max_len;
-         this->stride=stride;
-         this->batchSize=batchSize;
          if (max_len == 0 || stride == 0 || batchSize == 0)
          {
              throw std::invalid_argument("DataLoader dimensions must be positive");
@@ -53,10 +60,10 @@ class DataLoader
          {
              throw std::overflow_error("max_len byte size overflow");
          }
-         this->drop_last=drop_last;
-         this->cursor=0;
          initialise_Start_Indices(tokenIDs.size());
      }
+
+     DataLoader(const std::vector<uint32_t>& tokenIDs, const DataLoaderConfig& config);
 
      void reset();
 
