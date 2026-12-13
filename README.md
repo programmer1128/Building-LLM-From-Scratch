@@ -21,54 +21,54 @@ Median wall time over three measured passes per engine, converted to decimal MB/
 
 | Mixed text | C++ encode (MB/s) | tiktoken encode (MB/s) | C++ decode (MB/s) | tiktoken decode (MB/s) |
 | --- | ---: | ---: | ---: | ---: |
-| 1 MB | 60.00 | 11.66 | 501.22 | 133.09 |
-| 10 MB | 59.34 | 11.45 | 479.28 | 118.26 |
-| 100 MB | 57.28 | 9.61 | 381.98 | 113.44 |
-| 1 GB across 100 × 10 MB requests | 46.26 | 7.90 | 422.27 | 119.97 |
+| 1 MB | 65.30 | 11.96 | 692.33 | 151.84 |
+| 10 MB | 71.99 | 12.00 | 368.16 | 124.81 |
+| 100 MB | 59.06 | 10.04 | 516.29 | 115.69 |
+| 1 GB across 100 × 10 MB requests | 61.25 | 10.35 | 572.44 | 131.14 |
 
 The 1 GB aggregate reuses one in-memory 10 MB block for 100 independent calls per sample. The recorded C++ run warmed up with a full batch, while the tiktoken run warmed up with one request.
 
-For a 66-byte, 24-token multilingual request, median sample time divided by 25,000 requests was **1.15 vs 7.00 µs** to encode and **0.14 vs 0.79 µs** to decode, C++ first. These are warmed loop averages, with no request transport.
+For a 66-byte, 24-token multilingual request, median sample time divided by 25,000 requests was **1.10 vs 7.14 µs** to encode and **0.11 vs 0.72 µs** to decode, C++ first. These are warmed loop averages, with no request transport.
 
-Both engines also encoded a **single 1 GB request** in a separate one-pass capacity test pinned to logical CPU 2. C++ took **30.96 s** (32.29 MB/s, 6.96 GiB peak RSS) and tiktoken took **129.85 s** (7.70 MB/s, 4.84 GiB peak RSS). Each produced **393,010,000 IDs**. The 1 GB decode test uses 10 MB requests to keep the Python-side token buffers within available memory.
+Both engines also encoded a **single 1 GB request** in a separate one-pass capacity test pinned to logical CPU 0. C++ took **16.64 s** (60.10 MB/s, 3.43 GiB peak RSS) and tiktoken took **101.19 s** (9.88 MB/s, 4.84 GiB peak RSS). Each produced **393,010,000 IDs**. The 1 GB decode test uses 10 MB requests to keep the Python-side token buffers within available memory.
 
 Both implementations returned a contiguous native ID buffer for timed encoding. C++ uses `encode(text, false)`, and the official Python wheel exposes its Rust output via `encode_to_tiktoken_buffer` with an empty set of allowed special tokens. That Rust entry point still runs its special-token regex. Decode timing includes the Python binding’s ID conversion and byte copy for tiktoken. C++ decodes a native vector. Rank loading, file I/O, input preparation, and the C++ ID translation are outside the timing. The ratios compare these entry points on this corpus. [tiktoken 0.14.0 Rust core](https://github.com/openai/tiktoken/blob/0.14.0/src/lib.rs), [Python binding](https://github.com/openai/tiktoken/blob/0.14.0/src/py.rs)
 
 ### Stress inputs
 
-Each row is one UTF-8 request with no span breaks. Times are medians over three runs, pinned to logical CPU 2 for both implementations.
+Each row is one UTF-8 request with no span breaks. Times are medians over three runs, pinned to logical CPU 0 for both implementations.
 
 | Input | C++ encode | tiktoken encode |
 | --- | ---: | ---: |
-| 4 KiB of `a` | 10.81 ms | 0.74 ms |
-| 16 KiB of `a` | 159.02 ms | 3.54 ms |
-| 64 KiB of `a` | 2,431.66 ms | 15.42 ms |
-| 64 KiB of spaces | 2,568.47 ms | 20.60 ms |
-| 64 KiB of `!` | 2,788.87 ms | 16.36 ms |
-| 64 KiB of `🙂` | 1,859.83 ms | 4.04 ms |
+| 4 KiB of `a` | 0.44 ms | 0.65 ms |
+| 16 KiB of `a` | 2.07 ms | 2.87 ms |
+| 64 KiB of `a` | 9.45 ms | 13.24 ms |
+| 64 KiB of spaces | 12.18 ms | 17.41 ms |
+| 64 KiB of `!` | 9.28 ms | 12.80 ms |
+| 64 KiB of `🙂` | 2.59 ms | 3.30 ms |
 
-Increasing the repeated letter input fourfold increased C++ wall time by about 15× at each step. The C++ merge loop repeatedly scans and compacts a vector. Tiktoken 0.14.0 uses a heap to schedule merges on long pieces. [C++ merge loop](exp/tokenizers/BPE_Tokenizer.cpp#L334), [tiktoken merge implementation](https://github.com/openai/tiktoken/blob/0.14.0/src/lib.rs)
+C++ uses a two-path merge strategy in `mergeTokenIds`: chunks shorter than 128 bytes use the L1-friendly `Part` vector scan, while chunks of 128 bytes or more switch to a `thread_local` 2-way indexed `Slot` array paired with a packed `uint64_t` min-heap (`O(L log L)`), outperforming `tiktoken 0.14.0` across all tested stress spans. [C++ merge implementation](exp/tokenizers/BPE_Tokenizer.cpp#L416), [tiktoken merge implementation](https://github.com/openai/tiktoken/blob/0.14.0/src/lib.rs)
 
 ### Memory and hardware counters
 
-Peak process RSS includes input, vocabulary, allocator retention, and Python runtime where applicable. The decode process also holds IDs prepared by an encode before timing. Values are Linux `VmHWM` from a separate three-pass run pinned to logical CPU 2.
+Peak process RSS includes input, vocabulary, allocator retention, and Python runtime where applicable. The decode process also holds IDs prepared by an encode before timing. Values are Linux `VmHWM` from the same three-pass run pinned to logical CPU 0.
 
 | Request | C++ encode peak | tiktoken encode peak | C++ decode peak | tiktoken decode peak |
 | --- | ---: | ---: | ---: | ---: |
-| 1 MB | 24.2 MiB | 69.5 MiB | 23.9 MiB | 78.4 MiB |
-| 10 MB | 90.8 MiB | 111.6 MiB | 90.6 MiB | 239.6 MiB |
-| 100 MB | 730.3 MiB | 554.2 MiB | 729.9 MiB | 1,853.3 MiB |
+| 1 MB | 19.9 MiB | 68.1 MiB | 19.9 MiB | 76.9 MiB |
+| 10 MB | 52.7 MiB | 111.1 MiB | 52.5 MiB | 238.0 MiB |
+| 100 MB | 367.6 MiB | 553.7 MiB | 367.6 MiB | 1,851.7 MiB |
 
-At 100 MB, C++ used more peak memory for encoding. Its splitter materializes all spans in a vector before BPE. The Rust encoder iterates over regex matches as it encodes. [C++ splitter](exp/tokenizers/SplitStateMachine.cpp#L513), [Rust encoder](https://github.com/openai/tiktoken/blob/0.14.0/src/lib.rs)
+Instead of materializing all spans across the full input in one vector, C++ streams pre-tokenized spans in bounded 4,096-entry (`~64 KiB`) `thread_local` batches (`SplitStateMachine::splitBatch`), keeping peak RSS below `tiktoken` at every tested request size including 100 MB and 1 GB. [C++ bounded batch splitter](exp/tokenizers/SplitStateMachine.cpp#L583), [Rust encoder](https://github.com/openai/tiktoken/blob/0.14.0/src/lib.rs)
 
 One separate warmed 10 MB encoding pass on CPU 0 produced these counts. The allocation probe counts calls into the interposed glibc allocation functions on the encoding thread. The CPU counters cover user space and were collected via Linux `perf_event_open`.
 
 | Counter | C++ | tiktoken |
 | --- | ---: | ---: |
-| Allocation and reallocation calls | 3 | 1,512,080 |
-| CPU cycles | 578,436,546 | 3,041,968,100 |
-| Hardware cache misses | 475,652 | 526,314 |
-| Branch misses | 557,240 | 4,539,788 |
+| Allocation and reallocation calls | 2 | 1,512,080 |
+| CPU cycles | 561,746,362 | 3,351,064,760 |
+| Hardware cache misses | 300,402 | 782,854 |
+| Branch misses | 319,074 | 4,808,087 |
 
 ### Concurrency and vocabulary artifacts
 
@@ -79,7 +79,7 @@ One separate warmed 10 MB encoding pass on CPU 0 produced these counts. The allo
 
 ### Maintained test suite
 
-The tests now use GoogleTest through CMake/CTest and pytest, with one test case per source file. The adapter imports ranks through the public tokenizer interface. C++ compilation enforces normal access control. The performance tables above record the earlier benchmark run.
+The tests now use GoogleTest through CMake/CTest and pytest, with one test case per source file. The adapter imports ranks through the public tokenizer interface. C++ compilation enforces normal access control.
 
 ```bash
 cmake -S testing -B testing/build -DCMAKE_BUILD_TYPE=Release
