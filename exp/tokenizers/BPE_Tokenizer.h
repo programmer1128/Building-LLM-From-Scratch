@@ -126,6 +126,10 @@ class BPETokenizer
 
       inline void rebuildSpecialTokenIndex();
 
+      inline std::vector<DiskMergeRecord> sortedMergeRecords() const;
+
+      inline std::vector<std::pair<uint32_t, std::string_view>> sortedSpecialTokens() const;
+
       public:
 
       void init(const std::string& data, size_t maxVocabSize = std::numeric_limits<size_t>::max());
@@ -136,6 +140,8 @@ class BPETokenizer
       void save(const std::string& filePath) const;
 
       void load(const std::string& filePath);
+
+      std::string fingerprint() const;
 
       void display() const;
 

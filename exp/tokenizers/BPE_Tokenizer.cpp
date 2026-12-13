@@ -1,14 +1,58 @@
 #include "BPE_Tokenizer.h"
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <memory>
+#include <openssl/evp.h>
 #include <optional>
 #include <queue>
 #include <stdexcept>
+#include <string_view>
 #include "SplitStateMachine.h"
+
+
+/*
+Free functions without namespace { ... } (or static) have external linkage. 
+Later in ShardWriter.cpp or DatasetManifest.cpp, there can be hash data with OpenSSL. 
+If another .cpp file defines a helper with the same name (hashUpdateBytes, hashUpdateUint32LE, etc.),
+the linker would fail with a multiple definition error. Anonymous namespace prevents that
+*/
+
+namespace
+{
+     void hashUpdateBytes(EVP_MD_CTX* ctx, const void* data, size_t len)
+     {
+         if (len == 0)
+         {
+             return;
+         }
+         if (EVP_DigestUpdate(ctx, data, len) != 1)
+         {
+             throw std::runtime_error("OpenSSL EVP_DigestUpdate failed while hashing tokenizer fingerprint");
+         }
+     }
+
+     void hashUpdateUint32LE(EVP_MD_CTX* ctx, uint32_t value)
+     {
+         const std::array<uint8_t, 4> bytes = {
+             static_cast<uint8_t>(value & 0xFFU),
+             static_cast<uint8_t>((value >> 8) & 0xFFU),
+             static_cast<uint8_t>((value >> 16) & 0xFFU),
+             static_cast<uint8_t>((value >> 24) & 0xFFU)
+         };
+         hashUpdateBytes(ctx, bytes.data(), bytes.size());
+     }
+
+     void hashUpdateString(EVP_MD_CTX* ctx, std::string_view sv)
+     {
+         hashUpdateUint32LE(ctx, static_cast<uint32_t>(sv.size()));
+         hashUpdateBytes(ctx, sv.data(), sv.size());
+     }
+}// namespace
 
 inline std::vector<std::string_view> BPETokenizer::preTokenization(std::string_view data) const
 {
@@ -867,6 +911,120 @@ inline void BPETokenizer::encodeOrdinaryInto(std::string_view data, std::vector<
 }
 
 
+inline std::vector<BPETokenizer::DiskMergeRecord> BPETokenizer::sortedMergeRecords() const
+{
+     std::vector<DiskMergeRecord> sortedMerges;
+     sortedMerges.reserve(mergeRules.size());
+
+     for (const auto& [pairKey, newId] : mergeRules)
+     {
+          uint32_t leftId = static_cast<uint32_t>(pairKey >> 32);
+          uint32_t rightId = static_cast<uint32_t>(pairKey & 0xFFFFFFFFULL);
+          sortedMerges.push_back({leftId, rightId, newId});
+     }
+
+     std::sort(sortedMerges.begin(), sortedMerges.end(),
+               [](const DiskMergeRecord& a, const DiskMergeRecord& b)
+               {
+                    if (a.newId != b.newId)
+                    {
+                         return a.newId < b.newId;
+                    }
+                    if (a.leftId != b.leftId)
+                    {
+                         return a.leftId < b.leftId;
+                    }
+                    return a.rightId < b.rightId;
+               });
+
+     return sortedMerges;
+}
+
+inline std::vector<std::pair<uint32_t, std::string_view>> BPETokenizer::sortedSpecialTokens() const
+{
+     std::vector<std::pair<uint32_t, std::string_view>> sortedSpecials;
+     sortedSpecials.reserve(specialTokens.size());
+
+     for (const auto& [tokenStr, id] : specialTokens)
+     {
+          sortedSpecials.emplace_back(id, tokenStr);
+     }
+
+     std::sort(sortedSpecials.begin(), sortedSpecials.end(),
+               [](const auto& a, const auto& b)
+               {
+                    return a.first < b.first;
+               });
+
+     return sortedSpecials;
+}
+
+// Computes a deterministic lowercase 64-character SHA-256 hex digest over
+// tokenizer schema/pre-tokenizer identity, base byte vocabulary (0..255),
+// rank-ordered merge rules, and sorted special tokens.
+std::string BPETokenizer::fingerprint() const
+{
+     if (decoderMap.size() < 256)
+     {
+          throw std::logic_error("Cannot compute fingerprint for an uninitialized tokenizer");
+     }
+
+     std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+     if (!ctx || EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1)
+     {
+          throw std::runtime_error("Failed to initialize OpenSSL SHA-256 context");
+     }
+
+     static constexpr std::string_view kFingerprintSchema = "BPETokenizer:sha256:v1";
+     static constexpr std::string_view kPreTokenizerTag = "SplitStateMachine:cl100k_base:v1";
+     hashUpdateString(ctx.get(), kFingerprintSchema);
+     hashUpdateUint32LE(ctx.get(), kFormatVersion);
+     hashUpdateString(ctx.get(), kPreTokenizerTag);
+
+     // Hash base vocabulary slots 0..255 explicitly so permuted imported byte
+     // alphabets (via importRankedVocabulary) produce distinct fingerprints.
+     hashUpdateUint32LE(ctx.get(), 256U);
+     for (uint32_t id = 0; id < 256; ++id)
+     {
+          hashUpdateUint32LE(ctx.get(), id);
+          hashUpdateString(ctx.get(), decoderMap[id]);
+     }
+
+     const std::vector<DiskMergeRecord> sortedMerges = sortedMergeRecords();
+     hashUpdateUint32LE(ctx.get(), static_cast<uint32_t>(sortedMerges.size()));
+     for (const DiskMergeRecord& rec : sortedMerges)
+     {
+          hashUpdateUint32LE(ctx.get(), rec.leftId);
+          hashUpdateUint32LE(ctx.get(), rec.rightId);
+          hashUpdateUint32LE(ctx.get(), rec.newId);
+     }
+
+     const std::vector<std::pair<uint32_t, std::string_view>> sortedSpecials = sortedSpecialTokens();
+     hashUpdateUint32LE(ctx.get(), static_cast<uint32_t>(sortedSpecials.size()));
+     for (const auto& [id, tokenStr] : sortedSpecials)
+     {
+          hashUpdateUint32LE(ctx.get(), id);
+          hashUpdateString(ctx.get(), tokenStr);
+     }
+
+     std::array<uint8_t, EVP_MAX_MD_SIZE> digest{};
+     unsigned int digestLen = 0;
+     if (EVP_DigestFinal_ex(ctx.get(), digest.data(), &digestLen) != 1 || digestLen != 32)
+     {
+          throw std::runtime_error("OpenSSL EVP_DigestFinal_ex failed while computing tokenizer fingerprint");
+     }
+
+     static constexpr char kHexDigits[] = "0123456789abcdef";
+     std::string hexDigest(64, '\0');
+     for (unsigned int i = 0; i < digestLen; ++i)
+     {
+          hexDigest[i * 2] = kHexDigits[(digest[i] >> 4) & 0x0F];
+          hexDigest[i * 2 + 1] = kHexDigits[digest[i] & 0x0F];
+     }
+
+     return hexDigest;
+}
+
  void BPETokenizer::save(const std::string& filePath) const
 {
      if (hasImportedRanks)
@@ -890,20 +1048,7 @@ inline void BPETokenizer::encodeOrdinaryInto(std::string_view data, std::vector<
      out.write(reinterpret_cast<const char*>(&kFormatVersion), sizeof(kFormatVersion));
 
      //extract and sort merge rules by newId ascending (preserves rank order)
-     std::vector<DiskMergeRecord> sortedMerges;
-     sortedMerges.reserve(mergeRules.size());
-
-     for (const auto& [pairKey, newId] : mergeRules)
-     {
-         uint32_t leftId = static_cast<uint32_t>(pairKey >> 32);
-         uint32_t rightId = static_cast<uint32_t>(pairKey & 0xFFFFFFFFULL);
-         sortedMerges.push_back({leftId, rightId, newId});
-     }
-
-     std::sort(sortedMerges.begin(), sortedMerges.end(),
-            [](const DiskMergeRecord& a, const DiskMergeRecord& b) {
-                 return a.newId < b.newId;
-     });
+     const std::vector<DiskMergeRecord> sortedMerges = sortedMergeRecords();
 
      uint32_t numMerges = static_cast<uint32_t>(sortedMerges.size());
      out.write(reinterpret_cast<const char*>(&numMerges), sizeof(numMerges));
@@ -915,16 +1060,7 @@ inline void BPETokenizer::encodeOrdinaryInto(std::string_view data, std::vector<
      }
 
      //sort special tokens by id ascending for deterministic binary output
-     std::vector<std::pair<uint32_t, std::string_view>> sortedSpecials;
-     sortedSpecials.reserve(specialTokens.size());
-     for (const auto& [tokenStr, id] : specialTokens)
-     {
-         sortedSpecials.emplace_back(id, tokenStr);
-     }
-     std::sort(sortedSpecials.begin(), sortedSpecials.end(),
-               [](const auto& a, const auto& b) {
-                   return a.first < b.first;
-               });
+     const std::vector<std::pair<uint32_t, std::string_view>> sortedSpecials = sortedSpecialTokens();
 
      //write special tokens: [count] followed by [id][len][raw bytes]
      uint32_t numSpecials = static_cast<uint32_t>(sortedSpecials.size());
