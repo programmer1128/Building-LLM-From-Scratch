@@ -10,38 +10,46 @@
 #include <stdexcept>
 #include "SplitStateMachine.h"
 
-std::vector<std::string_view> BPETokenizer::preTokenization(std::string_view data) const
+inline std::vector<std::string_view> BPETokenizer::preTokenization(std::string_view data) const
 {
      return SplitStateMachine::split(data);
 }
 
 
-//this method builds up the token Seq Map
-void BPETokenizer::buildTokenIDSeq(const std::vector<std::string_view>& tokens)
+//this method builds up the token Seq Map by streaming bounded span batches
+//so large training corpora do not materialize millions of string_views in RAM
+inline void BPETokenizer::buildTokenIDSeq(std::string_view data)
 {
-     //construct the individual token seq for each of the individual token chunks
-     for(std::string_view tokenView : tokens)
+     std::vector<std::string_view> spanBatch;
+     size_t pos = 0;
+
+     while (pos < data.size())
      {
-         //for every token build up the token seq map
-         //ex= low-> l,o,w
-         std::string token(tokenView);
-         if(tokenChunkFreqMap.find(token)==tokenChunkFreqMap.end())
+         SplitStateMachine::splitBatch(data, pos, spanBatch);
+
+         for (std::string_view tokenView : spanBatch)
          {
-             tokenSeqMap[token]=std::vector<uint32_t>();
-             for(size_t i=0;i<token.size();i++)
+             //for every token build up the token seq map
+             //ex= low-> l,o,w
+             std::string token(tokenView);
+             if(tokenChunkFreqMap.find(token)==tokenChunkFreqMap.end())
              {
-                 tokenSeqMap[token].push_back((uint32_t)static_cast<uint8_t>(token[i]));
+                 tokenSeqMap[token]=std::vector<uint32_t>();
+                 for(size_t i=0;i<token.size();i++)
+                 {
+                     tokenSeqMap[token].push_back((uint32_t)static_cast<uint8_t>(token[i]));
+                 }
+                 tokenChunkFreqMap[token]=0;
              }
-             tokenChunkFreqMap[token]=0;
+             //count the freq of this token that will be used later in weighted freq counting
+             tokenChunkFreqMap[token]++;
          }
-         //count the freq of this token that will be used later in weighted freq counting
-         tokenChunkFreqMap[token]++;
      }
 }
 
 //this method builds up the reverse token indexing tokenPair-> list of words having the pair
 //and builds up the tokenPairFreq Map that is later used in code for weighted freq counting
-void BPETokenizer::construct_ReverseIndexing_And_TokenPair_Freq()
+inline void BPETokenizer::construct_ReverseIndexing_And_TokenPair_Freq()
 {
      for(const auto & tokenKeys:tokenChunkFreqMap)
      {
@@ -83,7 +91,7 @@ void BPETokenizer::construct_ReverseIndexing_And_TokenPair_Freq()
 }
 
 //this method initialises the max heap with the token pairs and the freq for the intial merge state
-void BPETokenizer::initialise_MergeRankHeap()
+inline void BPETokenizer::initialise_MergeRankHeap()
 {
      //go through the token pairs in the tokenPairFreq map and push them into the heap
      //for the intitial merge state
@@ -103,7 +111,7 @@ void BPETokenizer::initialise_MergeRankHeap()
 
 //this method updates the token id sequences by merging the max freq token pairs
 //into the new token
-void BPETokenizer::updateTokenIDSeq(const std::pair<uint32_t, uint32_t>& targetPair,
+inline void BPETokenizer::updateTokenIDSeq(const std::pair<uint32_t, uint32_t>& targetPair,
                                     const uint32_t updateToken)
 {
      uint64_t targetKey = (static_cast<uint64_t>(targetPair.first) << 32) | targetPair.second;
@@ -185,7 +193,7 @@ void BPETokenizer::updateTokenIDSeq(const std::pair<uint32_t, uint32_t>& targetP
 }
 
 //finds the max freq token pair required in BPE by using alzy deletion of the priority queue
-std::optional<std::pair<uint32_t,uint32_t>> BPETokenizer::find_Max_Freq_TokenPair()
+inline std::optional<std::pair<uint32_t,uint32_t>> BPETokenizer::find_Max_Freq_TokenPair()
 {
      //here we have to get the max freq pair from the rank priority queue. Now the queue
      //may hold stale entries, so first we have to verify the popping of the queue and
@@ -221,7 +229,7 @@ std::optional<std::pair<uint32_t,uint32_t>> BPETokenizer::find_Max_Freq_TokenPai
      return std::nullopt;
 }
 
-void BPETokenizer::training(size_t maxVocabSize)
+inline void BPETokenizer::training(size_t maxVocabSize)
 {
      //the training method does the pretraining of the tokenizer, where it learns how to
      //perform the merges of the token ids, into a new single token
@@ -274,7 +282,7 @@ void BPETokenizer::training(size_t maxVocabSize)
 }
 
 
-void BPETokenizer::init(const std::string &data, size_t maxVocabSize)
+ void BPETokenizer::init(const std::string &data, size_t maxVocabSize)
 {
      if (maxVocabSize < 256)
      {
@@ -308,11 +316,8 @@ void BPETokenizer::init(const std::string &data, size_t maxVocabSize)
          id++;
      }
 
-     //break the data into individual tokens
-     std::vector<std::string_view> tokens=preTokenization(data);
-
-     //construct the token id seq
-     buildTokenIDSeq(tokens);
+     //stream spans directly during sequence construction instead of buffering all string_views
+     buildTokenIDSeq(data);
 
      //construct the reverse indexing and the token pair freq map
      construct_ReverseIndexing_And_TokenPair_Freq();
@@ -326,14 +331,14 @@ void BPETokenizer::init(const std::string &data, size_t maxVocabSize)
 }
 
 
-uint32_t BPETokenizer::lookupMerge(uint32_t leftId, uint32_t rightId) const
+inline uint32_t BPETokenizer::lookupMerge(uint32_t leftId, uint32_t rightId) const noexcept
 {
      uint64_t pairKey = (static_cast<uint64_t>(leftId) << 32) | rightId;
      auto it = mergeRules.find(pairKey);
      return (it != mergeRules.end()) ? it->second : UINT32_MAX;
 }
 
-void BPETokenizer::mergeShortChunks(std::string_view chunk, std::vector<uint32_t>& outputTokenIDs) const
+inline void BPETokenizer::mergeShortChunks(std::string_view chunk, std::vector<uint32_t>& outputTokenIDs) const
 {
      if(chunk.empty())
      {
@@ -405,32 +410,34 @@ void BPETokenizer::mergeShortChunks(std::string_view chunk, std::vector<uint32_t
      }
 }
 
-struct Slot
-{
-     uint32_t tokenID;
-     uint32_t mergeID;
-     uint32_t prevIDX;
-     uint32_t nextIDX;
-
-     Slot(uint32_t tokenID,uint32_t mergeID, uint32_t prevID, uint32_t nextID)
-     {
-         this->tokenID=tokenID;
-         this->mergeID=mergeID;
-         this->prevIDX=prevID;
-         this->nextIDX=nextID;
-     }
-};
 
 //this method is used for merging long chunks of tokens using flat vectors as heap and 
 //2 way indexed array for merging instead of erase to do the task in O(Llog(L)) time
-void BPETokenizer::mergeLongChunks(std::string_view chunk, std::vector<uint32_t>& outputTokenIDs) const
+inline void BPETokenizer::mergeLongChunks(std::string_view chunk, std::vector<uint32_t>& outputTokenIDs) const
 {
      if (chunk.empty()) 
      {
          return;
      }
+     struct Slot
+     {
+          uint32_t tokenID;
+          uint32_t mergeID;
+          uint32_t prevIDX;
+          uint32_t nextIDX;
+
+          constexpr Slot(uint32_t tokenID,uint32_t mergeID, uint32_t prevID, uint32_t nextID)
+          {
+              this->tokenID=tokenID;
+              this->mergeID=mergeID;
+              this->prevIDX=prevID;
+              this->nextIDX=nextID;
+          }
+     };
+
      thread_local std::vector<Slot> slots;
      slots.clear();
+     slots.reserve(chunk.size());
 
      constexpr uint32_t NONE = UINT32_MAX;
      constexpr uint32_t DEAD = UINT32_MAX;
@@ -439,27 +446,16 @@ void BPETokenizer::mergeLongChunks(std::string_view chunk, std::vector<uint32_t>
      for(size_t i=0;i<chunk.size();i++)
      {
          uint32_t currID= static_cast<uint32_t>(static_cast<uint8_t>(chunk[i]));
-         uint32_t nextID=NONE;
+         uint32_t mergeID = MAX;
          if(i+1<chunk.size())
          {
-             nextID= static_cast<uint32_t>(static_cast<uint8_t>(chunk[i+1]));
+             uint32_t nextID = static_cast<uint32_t>(static_cast<uint8_t>(chunk[i+1]));
+             mergeID = lookupMerge(currID, nextID);
          }
-         uint32_t mergeID = lookupMerge(currID, nextID);
-         uint32_t prevSlotID = NONE;
-         uint32_t nextSlotID = NONE;
+         uint32_t prevSlotID = (i > 0) ? static_cast<uint32_t>(i - 1) : NONE;
+         uint32_t nextSlotID = (i + 1 < chunk.size()) ? static_cast<uint32_t>(i + 1) : NONE;
 
-         if(i>0)
-         {
-             prevSlotID = i-1;
-         }
-         if(i+1<chunk.size())
-         {
-             nextSlotID = i+1;
-         }
-
-         Slot slot(currID,mergeID,prevSlotID,nextSlotID);
-
-         slots.emplace_back(slot);
+         slots.emplace_back(currID, mergeID, prevSlotID, nextSlotID);
      }
 
      //create min heap using a thread_local uint64_t vector. C++ STL priority queue
@@ -609,7 +605,7 @@ void BPETokenizer::mergeLongChunks(std::string_view chunk, std::vector<uint32_t>
 }
 
 
-void BPETokenizer::mergeTokenIds(std::string_view chunk, std::vector<uint32_t>& outputTokenIDs) const
+inline void BPETokenizer::mergeTokenIds(std::string_view chunk, std::vector<uint32_t>& outputTokenIDs) const
 {
      if (chunk.empty())
      {
@@ -631,7 +627,7 @@ void BPETokenizer::mergeTokenIds(std::string_view chunk, std::vector<uint32_t>& 
      }
 }
 
-void BPETokenizer::rebuildSpecialTokenIndex()
+inline void BPETokenizer::rebuildSpecialTokenIndex()
 {
      specialTokenIds.clear();
      specialTokensByLen.clear();
@@ -661,7 +657,7 @@ void BPETokenizer::rebuildSpecialTokenIndex()
                });
 }
 
-uint32_t BPETokenizer::addSpecialToken(const std::string& token)
+ uint32_t BPETokenizer::addSpecialToken(const std::string& token)
 {
      if (decoderMap.size() < 256)
      {
@@ -685,7 +681,7 @@ uint32_t BPETokenizer::addSpecialToken(const std::string& token)
      return newId;
 }
 
-void BPETokenizer::addSpecialTokens(const std::vector<std::string>& tokens)
+ void BPETokenizer::addSpecialTokens(const std::vector<std::string>& tokens)
 {
      if (decoderMap.size() < 256)
      {
@@ -715,7 +711,7 @@ void BPETokenizer::addSpecialTokens(const std::vector<std::string>& tokens)
      }
 }
 
-std::optional<uint32_t> BPETokenizer::getSpecialTokenId(std::string_view token) const
+ std::optional<uint32_t> BPETokenizer::getSpecialTokenId(std::string_view token) const
 {
      auto it = specialTokens.find(token);
      if (it == specialTokens.end())
@@ -725,35 +721,44 @@ std::optional<uint32_t> BPETokenizer::getSpecialTokenId(std::string_view token) 
      return it->second;
 }
 
-void BPETokenizer::encodeOrdinaryInto(std::string_view data, std::vector<uint32_t>& outputTokenIDs) const
+inline void BPETokenizer::encodeOrdinaryInto(std::string_view data, std::vector<uint32_t>& outputTokenIDs) const
 {
      if (data.empty())
      {
          return;
      }
 
-     std::vector<std::string_view> tokens = preTokenization(data);
+     // Stream spans in bounded 4096-entry (~64 KiB) batches using a thread_local buffer.
+     // This keeps pre-tokenization inside a register-local loop and L1/L2 cache while
+     // avoiding multi-hundred-MB span vector allocations on large inputs.
+     thread_local std::vector<std::string_view> spanBatch;
+     size_t pos = 0;
 
-     for (const std::string_view vt : tokens)
+     while (pos < data.size())
      {
-         if (vt.size() == 1)
-         {
-             outputTokenIDs.push_back(static_cast<uint32_t>(static_cast<uint8_t>(vt[0])));
-             continue;
-         }
-         auto it = vocabulary.find(vt);
+         SplitStateMachine::splitBatch(data, pos, spanBatch);
 
-         if (it != vocabulary.end())
+         for (const std::string_view vt : spanBatch)
          {
-             outputTokenIDs.push_back(it->second);
-             continue;
-         }
+             if (vt.size() == 1)
+             {
+                 outputTokenIDs.push_back(static_cast<uint32_t>(static_cast<uint8_t>(vt[0])));
+                 continue;
+             }
+             auto it = vocabulary.find(vt);
 
-         mergeTokenIds(vt, outputTokenIDs);
+             if (it != vocabulary.end())
+             {
+                 outputTokenIDs.push_back(it->second);
+                 continue;
+             }
+
+             mergeTokenIds(vt, outputTokenIDs);
+         }
      }
 }
 
-std::vector<uint32_t> BPETokenizer::encodeOrdinary(std::string_view data) const
+ std::vector<uint32_t> BPETokenizer::encodeOrdinary(std::string_view data) const
 {
      std::vector<uint32_t> outputTokenIDs;
      outputTokenIDs.reserve(data.size() / 3);
@@ -761,7 +766,7 @@ std::vector<uint32_t> BPETokenizer::encodeOrdinary(std::string_view data) const
      return outputTokenIDs;
 }
 
-std::vector<uint32_t> BPETokenizer::encode(std::string_view data, bool allowSpecial) const
+ std::vector<uint32_t> BPETokenizer::encode(std::string_view data, bool allowSpecial) const
 {
      if (!allowSpecial || specialTokensByLen.empty())
      {
@@ -814,7 +819,7 @@ std::vector<uint32_t> BPETokenizer::encode(std::string_view data, bool allowSpec
 }
 
 
-std::string BPETokenizer::decode(const std::vector<uint32_t>& tokenIDs, bool skipSpecialTokens) const
+ std::string BPETokenizer::decode(const std::vector<uint32_t>& tokenIDs, bool skipSpecialTokens) const
 {
      size_t totalBytes = 0;
      for (uint32_t id : tokenIDs)
@@ -848,7 +853,7 @@ std::string BPETokenizer::decode(const std::vector<uint32_t>& tokenIDs, bool ski
 }
 
 
-void BPETokenizer::display() const
+ void BPETokenizer::display() const
 {
      for(const auto &key:tokenSeqMap)
      {
@@ -862,24 +867,7 @@ void BPETokenizer::display() const
 }
 
 
-namespace
-{
-    constexpr char kMagic[4] = {'A', 'B', 'P', 'E'};
-    constexpr uint32_t kFormatVersion = 1;
-    constexpr uint32_t kMaxSerializedMerges = 10'000'000;
-    constexpr uint32_t kMaxSerializedSpecials = 1'000'000;
-    constexpr uint32_t kMaxSpecialTokenLen = 65'536;
-
-    struct DiskMergeRecord
-    {
-        uint32_t leftId;
-        uint32_t rightId;
-        uint32_t newId;
-    };
-    static_assert(sizeof(DiskMergeRecord) == 12, "DiskMergeRecord must be tightly packed");
-}
-
-void BPETokenizer::save(const std::string& filePath) const
+ void BPETokenizer::save(const std::string& filePath) const
 {
      if (hasImportedRanks)
      {
@@ -956,7 +944,7 @@ void BPETokenizer::save(const std::string& filePath) const
      }
 }
 
-void BPETokenizer::load(const std::string& filePath)
+ void BPETokenizer::load(const std::string& filePath)
 {
      std::ifstream in(filePath, std::ios::binary);
      if (!in)
@@ -1084,7 +1072,7 @@ void BPETokenizer::load(const std::string& filePath)
      rebuildSpecialTokenIndex();
 }
 
-void BPETokenizer::importRankedVocabulary(const std::vector<std::string>& rankedPieces,
+ void BPETokenizer::importRankedVocabulary(const std::vector<std::string>& rankedPieces,
                                           const std::vector<std::pair<std::string, uint32_t>>& specials)
 {
      if (rankedPieces.size() < 256 || rankedPieces.size() > std::numeric_limits<uint32_t>::max())

@@ -14,6 +14,20 @@ class BPETokenizer
 {
       private:
 
+      static constexpr char kMagic[4] = {'A', 'B', 'P', 'E'};
+      static constexpr uint32_t kFormatVersion = 1;
+      static constexpr uint32_t kMaxSerializedMerges = 10'000'000;
+      static constexpr uint32_t kMaxSerializedSpecials = 1'000'000;
+      static constexpr uint32_t kMaxSpecialTokenLen = 65'536;
+
+      struct DiskMergeRecord
+      {
+          uint32_t leftId;
+          uint32_t rightId;
+          uint32_t newId;
+      };
+      static_assert(sizeof(DiskMergeRecord) == 12, "DiskMergeRecord must be tightly packed");
+
       long long tokenPairCount=0;
       bool hasImportedRanks = false;
 
@@ -76,41 +90,41 @@ class BPETokenizer
            uint32_t mergeId;
       };
 
-      std::vector<std::string_view> preTokenization(std::string_view data) const;
+      inline std::vector<std::string_view> preTokenization(std::string_view data) const;
 
-      void buildTokenIDSeq(const std::vector<std::string_view>& tokens);
+      inline void buildTokenIDSeq(std::string_view data);
 
       //this method builds up the reverse indexing token pair-> list of words containing the pair
       //and builds uo the token pair freq map used later for weighted counting
-      void construct_ReverseIndexing_And_TokenPair_Freq();
+      inline void construct_ReverseIndexing_And_TokenPair_Freq();
 
       //this method goes thorigh the token pair freq map and initialises the heap for the intial
       //merge state
-      void initialise_MergeRankHeap();
+      inline void initialise_MergeRankHeap();
 
-      void updateTokenIDSeq(const std::pair<uint32_t,uint32_t>& targetPair
+      inline void updateTokenIDSeq(const std::pair<uint32_t,uint32_t>& targetPair
            ,const uint32_t updateToken);
 
-      std::optional<std::pair<uint32_t,uint32_t>> find_Max_Freq_TokenPair();
+      inline std::optional<std::pair<uint32_t,uint32_t>> find_Max_Freq_TokenPair();
 
-      void training(size_t maxVocabSize);
+      inline void training(size_t maxVocabSize);
 
       //this method is used when the merged size is considerably small like below 128
       //because for a small chunk repeated heap allocations is slower than the part loop
-      void mergeShortChunks(std::string_view data, std::vector<uint32_t>& outputTokenIDs) const;
+      inline void mergeShortChunks(std::string_view data, std::vector<uint32_t>& outputTokenIDs) const;
 
       //this method is for long chunks whose size is more than 128 because then the part
       //loop will get us O(L^2) comparisons instead of heap look up of O(Llog(L))
-      void mergeLongChunks(std::string_view data, std::vector<uint32_t>& outputTokenIDs) const;
+      inline void mergeLongChunks(std::string_view data, std::vector<uint32_t>& outputTokenIDs) const;
 
 
-      void mergeTokenIds(std::string_view data, std::vector<uint32_t>& outputTokenIDs) const;
+      inline void mergeTokenIds(std::string_view data, std::vector<uint32_t>& outputTokenIDs) const;
 
-      void encodeOrdinaryInto(std::string_view data, std::vector<uint32_t>& outputTokenIDs) const;
+      inline void encodeOrdinaryInto(std::string_view data, std::vector<uint32_t>& outputTokenIDs) const;
 
-      uint32_t lookupMerge(uint32_t leftId,uint32_t rightId) const;
+      inline uint32_t lookupMerge(uint32_t leftId,uint32_t rightId) const noexcept;
 
-      void rebuildSpecialTokenIndex();
+      inline void rebuildSpecialTokenIndex();
 
       public:
 
@@ -131,9 +145,9 @@ class BPETokenizer
 
       std::optional<uint32_t> getSpecialTokenId(std::string_view token) const;
 
-      size_t getVocabSize() const noexcept { return decoderMap.size(); }
+      constexpr size_t getVocabSize() const noexcept { return decoderMap.size(); }
 
-      size_t vocabSize()
+      size_t vocabSize() const
       {
            return this->vocabulary.size();
       }
