@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <optional>
 #include <queue>
@@ -332,7 +333,7 @@ uint32_t BPETokenizer::lookupMerge(uint32_t leftId, uint32_t rightId) const
      return (it != mergeRules.end()) ? it->second : UINT32_MAX;
 }
 
-void BPETokenizer::mergeTokenIds(std::string_view chunk, std::vector<uint32_t>& outputTokenIDs) const
+void BPETokenizer::mergeShortChunks(std::string_view chunk, std::vector<uint32_t>& outputTokenIDs) const
 {
      if(chunk.empty())
      {
@@ -401,6 +402,232 @@ void BPETokenizer::mergeTokenIds(std::string_view chunk, std::vector<uint32_t>& 
      for(const Part& p:parts)
      {
          outputTokenIDs.push_back(p.id);
+     }
+}
+
+struct Slot
+{
+     uint32_t tokenID;
+     uint32_t mergeID;
+     uint32_t prevIDX;
+     uint32_t nextIDX;
+
+     Slot(uint32_t tokenID,uint32_t mergeID, uint32_t prevID, uint32_t nextID)
+     {
+         this->tokenID=tokenID;
+         this->mergeID=mergeID;
+         this->prevIDX=prevID;
+         this->nextIDX=nextID;
+     }
+};
+
+//this method is used for merging long chunks of tokens using flat vectors as heap and 
+//2 way indexed array for merging instead of erase to do the task in O(Llog(L)) time
+void BPETokenizer::mergeLongChunks(std::string_view chunk, std::vector<uint32_t>& outputTokenIDs) const
+{
+     if (chunk.empty()) 
+     {
+         return;
+     }
+     thread_local std::vector<Slot> slots;
+     slots.clear();
+
+     constexpr uint32_t NONE = UINT32_MAX;
+     constexpr uint32_t DEAD = UINT32_MAX;
+     constexpr uint32_t MAX  = UINT32_MAX;
+
+     for(size_t i=0;i<chunk.size();i++)
+     {
+         uint32_t currID= static_cast<uint32_t>(static_cast<uint8_t>(chunk[i]));
+         uint32_t nextID=NONE;
+         if(i+1<chunk.size())
+         {
+             nextID= static_cast<uint32_t>(static_cast<uint8_t>(chunk[i+1]));
+         }
+         uint32_t mergeID = lookupMerge(currID, nextID);
+         uint32_t prevSlotID = NONE;
+         uint32_t nextSlotID = NONE;
+
+         if(i>0)
+         {
+             prevSlotID = i-1;
+         }
+         if(i+1<chunk.size())
+         {
+             nextSlotID = i+1;
+         }
+
+         Slot slot(currID,mergeID,prevSlotID,nextSlotID);
+
+         slots.emplace_back(slot);
+     }
+
+     //create min heap using a thread_local uint64_t vector. C++ STL priority queue
+     //acts as a wrapper around this heap buffer 
+     //using the std::make_heap and std::pop_heap and std::push_heap
+     //methods internally, while giving access to only push, top, and pop. Normal priority
+     //queue allocates space on heap for every call of the mergeLongChunks. When the method
+     //ends normal priority queue, deletes the pointer to the heap on space, this makes the
+     //next call to again use malloc for heap space. Thread_local eliminates that, by calling the
+     //destructor after the thread which is running this method is done. 
+     
+     //2ndly when we do vector.clear here, the operation is O(1) as it just takes the begin and
+     //end pointers and does end=begin, but it does not free the memory capacity that was allocated
+     //previously. If the vector grew to be 1024, it's capacity keeps same upto 1024 pushing new 
+     //elements on the same memory space hence acting faster even. Hence we use a primitive 
+     //vector buffer instead of the STL priority queue with primitive std::make_heap for fastest
+     //performance
+
+     thread_local std::vector<uint64_t> heapBuffer;
+     heapBuffer.clear();
+
+     heapBuffer.reserve(chunk.size()*2);
+
+     //push the slot indexes and merge ids packed together as a uint64_t key into the heap
+     for(size_t i=0;i<slots.size();i++)
+     {
+         const Slot & slot=slots[i];
+
+         const uint32_t mergedID= slot.mergeID;
+
+         if(mergedID==MAX)
+         {
+             continue;
+         }
+         //constructing bit masked uint64_t key to push into the heap buffer vector so
+         //that it can be packed in 64 bit L1 cache line
+         const uint64_t key = static_cast<uint64_t>(mergedID)<<32 | i;
+
+         heapBuffer.push_back(key);
+     }
+
+     //calling the std::make_heap at once causes the entire vector to be converted to a heap
+     //in O(L) instead of O(Llog(L)) pushing the element and calling std::push_heap every operation
+     std::make_heap(heapBuffer.begin(), heapBuffer.end(), std::greater<uint64_t>{});
+
+
+     //after the heap is done, now we start popping the min rank pairs from the heap and merging them
+
+     while(!heapBuffer.empty())
+     {
+         std::pop_heap(heapBuffer.begin(), heapBuffer.end(), std::greater<uint64_t>{});
+         uint64_t key= heapBuffer.back();
+         heapBuffer.pop_back();
+
+         //now the key is a uint64_t masked key with the first 32 bits as the merged id and the next
+         //32 bits as the index
+         uint32_t mergedID= static_cast<uint32_t>(key>>32);
+         uint32_t index= static_cast<uint32_t>(key & 0xFFFFFFFFULL);
+
+         //now since we are doing lazy deletion here in the priority queue, we need to check
+         //if the popped index is not valid, which happens if it has been previously merged
+         //we need to discard it
+         if(slots[index].tokenID==DEAD || slots[index].mergeID!=mergedID)
+         {
+             continue;
+         }
+
+         //if this is a valid merge to be done, then we merge the indices 
+         //when we are merging, the left and right get merged to the left, so the right is marked
+         //dead. So we need the left pointing to the next right
+
+         /*
+         0->1->2->3->4->5
+         if 1 and 2 merged, then 2 is dead and we need to point 1 to 3
+         
+         */
+         //get the current right index
+         const uint32_t currRightIndex = slots[index].nextIDX;
+         
+         //get the new to be right index
+         const uint32_t updatedRightIndex = slots[currRightIndex].nextIDX;
+
+         //point the current node right to the updated right
+         slots[index].nextIDX= updatedRightIndex;
+         //the current tokenID will also be new merged ID, as 
+         //it is now a new token representation
+         slots[index].tokenID= mergedID;
+         
+         uint32_t newMergedID = MAX;
+
+         if(updatedRightIndex!=NONE)
+         {   
+             //point the updated nodes prev to the current index
+             slots[updatedRightIndex].prevIDX = index;
+
+             //now we have a new token pair of the current node and the next updated right
+             //so we look it up in our merge table
+             newMergedID= lookupMerge(mergedID, slots[updatedRightIndex].tokenID);
+         }
+
+         //mark the merged ID of the merged node as dead
+         slots[currRightIndex].mergeID= DEAD;
+         slots[currRightIndex].nextIDX= NONE;
+         slots[currRightIndex].prevIDX= NONE;
+         slots[currRightIndex].tokenID= NONE;
+
+
+         //mark the current slot with the new merged ID
+         slots[index].mergeID= newMergedID;
+         
+
+         if(newMergedID!=MAX)
+         {
+             uint64_t key = static_cast<uint64_t>(newMergedID)<<32 | index;
+             heapBuffer.push_back(key);
+             //push to heap
+             std::push_heap(heapBuffer.begin(), 
+                 heapBuffer.end(),std::greater<uint64_t>{});
+         }
+
+         //we also have to compute the current and it's previous slot if any
+         if(slots[index].prevIDX==NONE)
+         {
+             continue;
+         }
+         uint32_t prevIndex= slots[index].prevIDX;
+         newMergedID= lookupMerge(slots[prevIndex].tokenID, mergedID);
+
+         //again, we mark the left prev node with the newMergedID
+         slots[prevIndex].mergeID= newMergedID;
+
+         //if this is valid then only we push
+         if(newMergedID!=MAX)
+         {
+             uint64_t key = static_cast<uint64_t>(newMergedID)<<32 | prevIndex;
+             heapBuffer.push_back(key);
+             //push to heap 
+             std::push_heap(heapBuffer.begin(),
+                 heapBuffer.end(), std::greater<uint64_t>{});
+         }
+     }
+
+     for (uint32_t curr = 0; curr != NONE; curr = slots[curr].nextIDX)
+     {
+         outputTokenIDs.push_back(slots[curr].tokenID);
+     }
+}
+
+
+void BPETokenizer::mergeTokenIds(std::string_view chunk, std::vector<uint32_t>& outputTokenIDs) const
+{
+     if (chunk.empty())
+     {
+         return;
+     }
+     //benchmark of size based on performance
+     constexpr size_t kLongChunkThreshold = 128;
+     if (chunk.size() < kLongChunkThreshold)
+     {
+         //L1 vector scan with Part loop for short chunks to avoid heap allocations overhead
+         //on small data
+         mergeShortChunks(chunk, outputTokenIDs); 
+     }
+     else
+     {
+         //for large scans heap method to prevent O(L^2) due to part scan and use
+         //thread_local Slot array + uint64_t min-heap
+         mergeLongChunks(chunk, outputTokenIDs);  
      }
 }
 
@@ -854,5 +1081,131 @@ void BPETokenizer::load(const std::string& filePath)
          specialTokens.emplace(std::move(tokenStr), id);
      }
 
+     rebuildSpecialTokenIndex();
+}
+
+void BPETokenizer::importRankedVocabulary(const std::vector<std::string>& rankedPieces,
+                                          const std::vector<std::pair<std::string, uint32_t>>& specials)
+{
+     if (rankedPieces.size() < 256 || rankedPieces.size() > std::numeric_limits<uint32_t>::max())
+     {
+          throw std::invalid_argument("Ranked vocabulary must contain at least 256 single-byte entries");
+     }
+
+     std::array<bool, 256> seenBaseBytes{};
+     for (size_t i = 0; i < 256; ++i)
+     {
+          if (rankedPieces[i].size() != 1)
+          {
+               throw std::invalid_argument("Base rank entries 0..255 must be single-byte strings");
+          }
+          const uint8_t byteVal = static_cast<uint8_t>(rankedPieces[i][0]);
+          if (seenBaseBytes[byteVal])
+          {
+               throw std::invalid_argument("Duplicate byte entry in base ranks 0..255");
+          }
+          seenBaseBytes[byteVal] = true;
+     }
+
+     boost::unordered_flat_map<std::string, uint32_t, TransparentStringHash, std::equal_to<>> newVocabulary;
+     std::vector<std::string> newDecoderMap(256);
+     boost::unordered_flat_map<uint64_t, uint32_t> newMergeRules;
+
+     newVocabulary.reserve(rankedPieces.size());
+     newDecoderMap.reserve(rankedPieces.size() + specials.size());
+     newMergeRules.reserve(rankedPieces.size() - 256);
+
+     for (uint32_t b = 0; b < 256; ++b)
+     {
+          newDecoderMap[b] = std::string(1, static_cast<char>(b));
+          newVocabulary.try_emplace(newDecoderMap[b], b);
+     }
+
+     std::vector<uint32_t> seq;
+     for (size_t idx = 256; idx < rankedPieces.size(); ++idx)
+     {
+          const uint32_t rank = static_cast<uint32_t>(idx);
+          const std::string& piece = rankedPieces[idx];
+          if (piece.size() < 2 || newVocabulary.contains(piece))
+          {
+               throw std::invalid_argument("Invalid or duplicate ranked merge piece");
+          }
+
+          seq.resize(piece.size());
+          for (size_t j = 0; j < piece.size(); ++j)
+          {
+               seq[j] = static_cast<uint32_t>(static_cast<uint8_t>(piece[j]));
+          }
+
+          while (seq.size() > 2)
+          {
+               uint32_t bestRank = UINT32_MAX;
+               size_t bestPos = 0;
+               for (size_t j = 0; j + 1 < seq.size(); ++j)
+               {
+                    uint64_t key = (static_cast<uint64_t>(seq[j]) << 32) | seq[j + 1];
+                    auto it = newMergeRules.find(key);
+                    if (it != newMergeRules.end() && it->second < bestRank)
+                    {
+                         bestRank = it->second;
+                         bestPos = j;
+                    }
+               }
+               if (bestRank == UINT32_MAX)
+               {
+                    break;
+               }
+               seq[bestPos] = bestRank;
+               seq.erase(seq.begin() + bestPos + 1);
+          }
+
+          if (seq.size() != 2)
+          {
+               throw std::invalid_argument("Ranked piece cannot be formed from prior ranks");
+          }
+
+          uint64_t pairKey = (static_cast<uint64_t>(seq[0]) << 32) | seq[1];
+          if (newMergeRules.contains(pairKey))
+          {
+               throw std::invalid_argument("Duplicate merge pair in ranked vocabulary");
+          }
+          newMergeRules.emplace(pairKey, rank);
+          newVocabulary.try_emplace(piece, rank);
+          newDecoderMap.push_back(piece);
+     }
+
+     boost::unordered_flat_map<std::string, uint32_t, TransparentStringHash, std::equal_to<>> newSpecialTokens;
+     boost::unordered_flat_set<uint32_t> seenSpecialIds;
+     newSpecialTokens.reserve(specials.size());
+     seenSpecialIds.reserve(specials.size());
+
+     for (const auto& [specialStr, specialId] : specials)
+     {
+          if (specialStr.empty() || specialId < rankedPieces.size() ||
+              newSpecialTokens.contains(specialStr) || seenSpecialIds.contains(specialId))
+          {
+               throw std::invalid_argument("Invalid or colliding special token in ranked vocabulary import");
+          }
+          seenSpecialIds.insert(specialId);
+          newSpecialTokens.emplace(specialStr, specialId);
+          if (specialId >= newDecoderMap.size())
+          {
+               newDecoderMap.resize(static_cast<size_t>(specialId) + 1);
+          }
+          newDecoderMap[specialId] = specialStr;
+     }
+
+     // Commit staged state only after all validation succeeds
+     vocabulary = std::move(newVocabulary);
+     decoderMap = std::move(newDecoderMap);
+     mergeRules = std::move(newMergeRules);
+     specialTokens = std::move(newSpecialTokens);
+     tokenChunkFreqMap.clear();
+     tokenSeqMap.clear();
+     tokenPairFreqMap.clear();
+     reversedTokenMap.clear();
+     mergeRankPQ = {};
+     tokenPairCount = 0;
+     hasImportedRanks = true;
      rebuildSpecialTokenIndex();
 }

@@ -95,6 +95,15 @@ class BPETokenizer
 
       void training(size_t maxVocabSize);
 
+      //this method is used when the merged size is considerably small like below 128
+      //because for a small chunk repeated heap allocations is slower than the part loop
+      void mergeShortChunks(std::string_view data, std::vector<uint32_t>& outputTokenIDs) const;
+
+      //this method is for long chunks whose size is more than 128 because then the part
+      //loop will get us O(L^2) comparisons instead of heap look up of O(Llog(L))
+      void mergeLongChunks(std::string_view data, std::vector<uint32_t>& outputTokenIDs) const;
+
+
       void mergeTokenIds(std::string_view data, std::vector<uint32_t>& outputTokenIDs) const;
 
       void encodeOrdinaryInto(std::string_view data, std::vector<uint32_t>& outputTokenIDs) const;
@@ -103,19 +112,12 @@ class BPETokenizer
 
       void rebuildSpecialTokenIndex();
 
-      uint32_t addSpecialToken(const std::string& token);
-
-      std::optional<uint32_t> getSpecialTokenId(std::string_view token) const;
-
-      size_t getVocabSize() const noexcept { return decoderMap.size(); }
-
-      std::vector<uint32_t> encodeOrdinary(std::string_view data) const;
-
-      void addSpecialTokens(const std::vector<std::string>& tokens);
-
       public:
 
       void init(const std::string& data, size_t maxVocabSize = std::numeric_limits<size_t>::max());
+
+      void importRankedVocabulary(const std::vector<std::string>& rankedPieces,
+                                  const std::vector<std::pair<std::string, uint32_t>>& specials = {});
 
       void save(const std::string& filePath) const;
 
@@ -123,10 +125,20 @@ class BPETokenizer
 
       void display() const;
 
+      uint32_t addSpecialToken(const std::string& token);
+
+      void addSpecialTokens(const std::vector<std::string>& tokens);
+
+      std::optional<uint32_t> getSpecialTokenId(std::string_view token) const;
+
+      size_t getVocabSize() const noexcept { return decoderMap.size(); }
+
       size_t vocabSize()
       {
            return this->vocabulary.size();
       }
+
+      std::vector<uint32_t> encodeOrdinary(std::string_view data) const;
 
       std::vector<uint32_t> encode(std::string_view data, bool allowSpecial = true) const;
 
