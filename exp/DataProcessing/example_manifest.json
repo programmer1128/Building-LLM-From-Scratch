@@ -1,0 +1,14 @@
+{
+     "format_version": 1,
+     "dataset_id": "pretrain-v1",
+     "split": "train",
+     "tokenizer_hash": "...",
+     "token_dtype": "uint32",
+     "total_tokens": 20000000,
+     "shards": 
+     [
+         {"id": 0, "path": "shard_000.bin", "tokenCount": 10000000, "checkSum": "..."},
+         
+         {"id": 1, "path": "shard_001.bin", "tokenCount": 10000000, "checkSum": "..."}
+     ]
+}

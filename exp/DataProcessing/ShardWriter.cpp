@@ -1,14 +1,23 @@
 #include "ShardWriter.h"
-#include "exp/DataProcessing/TokenShardHeader.h"
 #include <filesystem>
 #include <iostream>
+#include <stdexcept>
 #include <system_error>
 #include <fstream>
 
-bool ShardWriter::createShardFiles(const std::string& fileName, const TokenShardHeader& header,
+bool ShardWriter::createShardFile(const std::string& fileName, const TokenShardHeader& header,
      const std::span<const uint32_t> tokenIDs)
 {
-     validateTokenShardHeader(header);
+     try 
+     {
+         validateTokenShardHeader(header);
+     } 
+     catch(const std::invalid_argument& e) 
+     {
+         std::cerr<<e.what()<<"\n";
+         return false;
+     }
+    
      if (tokenIDs.empty() || header.tokenCount != tokenIDs.size())
      {
          std::cerr << "Token span is empty or does not match header.tokenCount\n";
@@ -25,6 +34,10 @@ bool ShardWriter::createShardFiles(const std::string& fileName, const TokenShard
          return false;
      }
      const std::filesystem::path finalPath(fileName);
+     if(!finalPath.has_filename())
+     {
+         return false;
+     }
      const std::filesystem::path tempPath = finalPath.string()+".tmp";
 
      //check if the final path has a parent directory. This helps in checking for
@@ -35,7 +48,7 @@ bool ShardWriter::createShardFiles(const std::string& fileName, const TokenShard
          std::filesystem::create_directories(finalPath.parent_path(),ec);
          if(ec)
          {
-             std::cout<<ec<<"\n";
+             std::cerr<<ec.message()<<"\n";
              return false;
          }
      }
@@ -64,6 +77,7 @@ bool ShardWriter::createShardFiles(const std::string& fileName, const TokenShard
      std::filesystem::rename(tempPath, finalPath, ec);
      if (ec)
      {
+         std::cerr<<ec.message()<<"\n";
          std::filesystem::remove(tempPath, ec);
          return false;
      }

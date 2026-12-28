@@ -3,6 +3,7 @@
 #include <string>
 #include <span>
 #include "TokenShardHeader.h"
+#include <cstdint>
 
 namespace ShardWriter
 {
@@ -10,6 +11,6 @@ namespace ShardWriter
      //pre-processor loop and then opens a file and writes the token ids to them and
      //closes it
      
-     bool createShardFiles(const std::string& fileName, 
+     bool createShardFile(const std::string& fileName, 
          const TokenShardHeader& header, const std::span<const uint32_t> tokenIDs);
-};
+}

@@ -4,6 +4,7 @@
 #include <type_traits>
 #include <array>
 #include <stdexcept>
+#include <string_view>
 
 // if dataset processing drops data directly into std::vector<uint32_t> into
 // files like shard_000.bin , there can be problem in reading files on different 
@@ -123,6 +124,40 @@ inline TokenShardHeader makeTokenShardHeader(
     validateTokenShardHeader(header);
 
     return header;
+}
+
+inline uint8_t hexNibble(char c)
+{
+    if (c >= '0' && c <= '9') 
+    {
+       return static_cast<uint8_t>(c - '0');
+    }
+    if (c >= 'a' && c <= 'f') 
+    {
+       return static_cast<uint8_t>(c - 'a' + 10);
+    }
+    if (c >= 'A' && c <= 'F') 
+    {
+       return static_cast<uint8_t>(c - 'A' + 10);
+    }
+    throw std::invalid_argument("Invalid hex character in SHA-256 string");
+}
+
+inline std::array<uint8_t, 32> SHA_256_HexToBytes(std::string_view hex)
+{
+    if (hex.size() != 64)
+    {
+       throw std::invalid_argument("SHA-256 hex string must be exactly 64 characters");
+    }
+
+    std::array<uint8_t, 32> out{};
+    for (std::size_t i = 0; i < out.size(); ++i)
+    {
+       const uint8_t high = hexNibble(hex[2 * i]);
+       const uint8_t low  = hexNibble(hex[2 * i + 1]);
+       out[i] = static_cast<uint8_t>((high << 4) | low);
+    }
+    return out;
 }
 
 static_assert(std::is_trivially_copyable_v<TokenShardHeader>, 
