@@ -3,18 +3,24 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
-#include <iomanip>
 
 namespace 
 {
-     size_t returnPoint(size_t available, size_t expectedLen, size_t index, size_t size)
+     std::size_t returnPoint(std::size_t available, std::size_t expectedLen,
+                             std::size_t index, std::size_t size)
      {
          return (available < expectedLen && index > 0) ? index : size;
+     }
+
+     bool isAsciiWhitespace(unsigned char ch) noexcept
+     {
+         return ch == ' ' || ch == '\n' || ch == '\r' ||
+                ch == '\t' || ch == '\v' || ch == '\f';
      }
 }
 
 
-size_t TextFileReader::findSafeSplitPoint(std::string_view textBuffer)
+std::size_t TextFileReader::findSafeSplitPoint(std::string_view textBuffer)
 {
      if (textBuffer.empty())
      {
@@ -26,19 +32,34 @@ size_t TextFileReader::findSafeSplitPoint(std::string_view textBuffer)
      const std::size_t windowStart =
          (size > kDelimiterLookback) ? (size - kDelimiterLookback) : 0;
 
-     //scan back within the tail window for '\n' or ' '.
+     // Scan back within the tail window for '\n' or ' '.
+     // Require the next byte to be visible non-whitespace ASCII (0x21..0x7E)
+     // (and for ' ', also require the previous byte not to be ASCII whitespace)
+     // so multi-character whitespace runs are not split across chunk boundaries.
      for (std::size_t i = size; i > windowStart; --i)
      {
          const std::size_t idx = i - 1;
          const auto point = static_cast<unsigned char>(textBuffer[idx]);
- 
-         if (point == '\n')
+
+         if (idx + 1 < size)
          {
-             return idx + 1;
-         }
-         if (point == ' ' && idx > 0)
-         {
-             return idx;
+             const auto next = static_cast<unsigned char>(textBuffer[idx + 1]);
+             const bool nextIsVisibleAscii = (next >= 0x21u && next <= 0x7Eu);
+             if (nextIsVisibleAscii)
+             {
+                 if (point == '\n')
+                 {
+                     return idx + 1;
+                 }
+                 if (point == ' ' && idx > 0)
+                 {
+                     const auto prev = static_cast<unsigned char>(textBuffer[idx - 1]);
+                     if (!isAsciiWhitespace(prev))
+                     {
+                         return idx;
+                     }
+                 }
+             }
          }
      }
 
@@ -113,6 +134,14 @@ bool TextFileReader::next(DataSetReader::Document &doc)
          if(doc.text.size()==this->chunkSize)
          {
              //if doc.text already has reached chunk size then we return true immediately
+             doc.endOfDocument=false;
+             if (doc.source != this->sourcePath)
+             {
+                 doc.source.assign(this->sourcePath);
+             }
+             doc.docIndex = 0;
+             readerStats.recordsEmitted++;
+             readerStats.bytesEmitted += doc.text.size();
              return true;
          }
      }
@@ -124,24 +153,58 @@ bool TextFileReader::next(DataSetReader::Document &doc)
           static_cast<std::streamsize>(chunkSize - carryLen));
      const std::size_t totalBytes = carryLen + static_cast<std::size_t>(file.gcount());
      
+     doc.text.resize(totalBytes);
+
+
+     if(file.bad())
+     {
+         throw std::runtime_error("Bad File Condition\n");
+     }
+
      if (totalBytes==0) 
      {
          this->endOfFile=true;
          return false;
      } 
+
+     if(file.eof())
+     {
+         this->endOfFile=true;
+         doc.endOfDocument=true;
+     }
      else 
      {
+         doc.endOfDocument=false;
          //if this is not the end of file then we find the safe split point
-         size_t splitPoint = findSafeSplitPoint(doc.text);
+         std::size_t splitPoint = findSafeSplitPoint(doc.text);
          
          if(splitPoint<doc.text.size())
          {
              leftOverBuffer.assign(doc.text, splitPoint);
          }
+         else if(file.peek() == std::ifstream::traits_type::eof())
+         {
+             // When a read fills chunkSize exactly at EOF, read() does not set
+             // eofbit; verify we did not hit a hard I/O error before completing.
+             if(file.bad())
+             {
+                 throw std::runtime_error("Bad File Condition\n");
+             }
+             this->endOfFile=true;
+             doc.endOfDocument=true;
+         }
 
          //resize doc.text upto the safeSplitPoint index
          doc.text.resize(splitPoint);
      }
+
+     
+
+     if (doc.source != this->sourcePath)
+     {
+         doc.source.assign(this->sourcePath);
+     }
+     doc.docIndex = 0;
 
      readerStats.recordsEmitted++;
      readerStats.bytesEmitted += doc.text.size();
