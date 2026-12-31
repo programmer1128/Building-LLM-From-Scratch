@@ -7,7 +7,6 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <system_error>
 
 class TextFileReader: public DataSetReader::Reader
@@ -24,8 +23,6 @@ class TextFileReader: public DataSetReader::Reader
      // before reading the remainder up to chunkSize from the same file.
      std::string leftOverBuffer;
      DataSetReader::ReaderStats readerStats{};
-
-     std::size_t findSafeSplitPoint(std::string_view textBuffer);
 
 
      public:

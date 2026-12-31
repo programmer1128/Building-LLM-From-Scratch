@@ -1,7 +1,9 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace DataSetReader
 {
@@ -65,4 +67,27 @@ namespace DataSetReader
          protected:
          Reader() = default;
      };
+
+     inline bool isAsciiWhitespace(unsigned char ch) noexcept
+     {
+         return ch == ' ' || ch == '\n' || ch == '\r' ||
+                ch == '\t' || ch == '\v' || ch == '\f';
+     }
+
+     inline bool isWhitespaceOnly(std::string_view text) noexcept
+     {
+         for (const char ch : text)
+         {
+             if (!isAsciiWhitespace(static_cast<unsigned char>(ch)))
+             {
+                 return false;
+             }
+         }
+         return true;
+     }
+
+     // Finds a safe split boundary within `textBuffer` without slicing multi-byte
+     // UTF-8 codepoints or consecutive ASCII whitespace runs across chunks.
+     // Throws std::invalid_argument if `textBuffer` is empty.
+     std::size_t findSafeSplitPoint(std::string_view textBuffer);
 }

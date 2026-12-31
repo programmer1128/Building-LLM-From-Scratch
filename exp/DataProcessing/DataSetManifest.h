@@ -9,7 +9,7 @@
 #include "TokenShardHeader.h"
 #include <optional>
 
-namespace DatasetManifest
+namespace DataSetManifest
 {
      bool isSafeRelativeShardPath(std::string_view rawPath);
 

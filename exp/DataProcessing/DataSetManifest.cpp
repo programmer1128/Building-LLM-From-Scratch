@@ -11,7 +11,8 @@
 #include <limits>
 
 
-bool DatasetManifest::isSafeRelativeShardPath(std::string_view rawPath)
+
+bool DataSetManifest::isSafeRelativeShardPath(std::string_view rawPath)
 {
      if(rawPath.empty())
      {
@@ -52,7 +53,7 @@ bool DatasetManifest::isSafeRelativeShardPath(std::string_view rawPath)
 }
 
 //this function validates the SHA256 Hash
-bool DatasetManifest::isValid_SHA_256_Hex(std::string_view hex)
+bool DataSetManifest::isValid_SHA_256_Hex(std::string_view hex)
 {
      if (hex.size() != 64)
      {
@@ -71,7 +72,7 @@ bool DatasetManifest::isValid_SHA_256_Hex(std::string_view hex)
      return true;
 }
 
-std::string DatasetManifest::SHA_256_BytesToHex(std::span<const uint8_t, 32> bytes)
+std::string DataSetManifest::SHA_256_BytesToHex(std::span<const uint8_t, 32> bytes)
 {
      static constexpr char kHexDigits[] = "0123456789abcdef";
 
@@ -87,7 +88,7 @@ std::string DatasetManifest::SHA_256_BytesToHex(std::span<const uint8_t, 32> byt
      return hex;
 }
 
-void DatasetManifest::Manifest::validate() const
+void DataSetManifest::Manifest::validate() const
 {
      if (format_version != 1)
      {
@@ -193,7 +194,7 @@ void DatasetManifest::Manifest::validate() const
      }
 }
 
-void DatasetManifest::Manifest::save(const std::filesystem::path &filePath) const
+void DataSetManifest::Manifest::save(const std::filesystem::path &filePath) const
 {
      // Refuse to persist an invalid or inconsistent manifest
      validate();
@@ -278,7 +279,7 @@ void DatasetManifest::Manifest::save(const std::filesystem::path &filePath) cons
      }
 }
 
-DatasetManifest::Manifest DatasetManifest::Manifest::load(const std::filesystem::path &filePath)
+DataSetManifest::Manifest DataSetManifest::Manifest::load(const std::filesystem::path &filePath)
 {
      if (filePath.empty() || !filePath.has_filename() ||
          filePath.filename() == "." || filePath.filename() == "..")
@@ -460,7 +461,7 @@ DatasetManifest::Manifest DatasetManifest::Manifest::load(const std::filesystem:
      return manifest;
 }
 
-void DatasetManifest::Manifest::verifyShardHeader(uint32_t shardId, 
+void DataSetManifest::Manifest::verifyShardHeader(uint32_t shardId, 
          const TokenShardHeader &header) const
 {
      // Re-check magic, version, bytesPerToken (2 or 4), endianFlag, and non-zero tokenCount
