@@ -2,353 +2,92 @@
 
 #include "DataSetManifest.h"
 #include "DataSetReader.h"
-#include "tokenizers/BPE_Tokenizer.h"
-#include <cstdint>
-#include <exception>
-#include <filesystem>
-#include <iostream>
-#include <optional>
-#include <stack>
-#include <stdexcept>
-#include <system_error>
-#include <unordered_map>
-#include <unordered_set>
-#include <algorithm>
-#include <iomanip>
-#include <span>
-#include <sstream>
-
 #include "ShardWriter.h"
 #include "TokenShardHeader.h"
+#include "tokenizers/BPE_Tokenizer.h"
 
+#include <openssl/evp.h>
 
-
-void DataSetPreprocessor::validateConfig_And_Tokenizer_MetaData()
-{
-     
-}
-
-
-
-void DataSetPreprocessor::addFilePaths(std::vector<std::filesystem::path> &filePaths, 
-     const std::vector<std::filesystem::path> &input)
-{
-     std::stack<std::filesystem::path> directoryStack;
-     std::unordered_set<std::filesystem::path> uniquePaths;
-
-     for(const auto& entry: input)
-     {
-         //every entry of the stack is a directory so we psuh all files in them
-         //into out filePaths vector, if any directory, we push them to stack
-         while(!directoryStack.empty())
-         {
-             const std::filesystem::path currDirPath= directoryStack.top();
-             directoryStack.pop();
-
-             std::error_code ec;
-
-             for(const auto& nestedEntry: 
-                 std::filesystem::directory_iterator(currDirPath))
-             {
-                 if(nestedEntry.is_directory(ec))
-                 {
-                     directoryStack.push(nestedEntry);
-                 }
-                 else if(nestedEntry.is_regular_file(ec))
-                 {
-                     if(uniquePaths.find(nestedEntry)==uniquePaths.end())
-                     {
-                         uniquePaths.insert(nestedEntry);
-                         filePaths.push_back(nestedEntry);
-                     }
-                 }
-             }
-         }
-         std::error_code ec;
-         if(std::filesystem::is_directory(entry, ec))
-         {
-             directoryStack.push(entry);
-         }
-         else if(std::filesystem::is_regular_file(entry, ec))
-         {
-             if(uniquePaths.find(entry)==uniquePaths.end())
-             {
-                 uniquePaths.insert(entry);
-                 filePaths.push_back(entry);
-             }
-         }
-     }
-}
-
-void DataSetPreprocessor::getGroupedFileSet(
-             std::unordered_map<std::string, std::vector<std::filesystem::path>> groupedFiles,
-             const std::vector<std::filesystem::path>&input)
-{
-     std::vector<std::filesystem::path> filePaths;
-
-     addFilePaths(filePaths, input);
-
-     if(filePaths.empty())
-     {
-         throw std::invalid_argument("Give valid arguments as resulting file paths are empty");
-     }
-
-     std::sort(filePaths.begin(), filePaths.end());
-     
-     //filter into separate vectors inside a map
-     const std::unordered_set<std::string> allowed = {".txt", ".parquet", ".jsonl"};
-
-     for(auto& file:filePaths)
-     {
-         std::string ext = file.extension().string();
-         if (allowed.contains(ext)) 
-         { 
-             groupedFiles[ext].push_back(std::move(file));
-         }
-     }
-}
-
-
-
-
-DataSetPreprocessor::Result DataSetPreprocessor::run(const Config& config, const BPETokenizer& tokenizer)
-{
-     //validate the configuration set 
-     validateConfig(config);
-
-     //get tokenizer meta data
-     const size_t VOCAB_SIZE= tokenizer.getVocabSize();
-     const std::optional<uint32_t> EOS_TOKEN_ID_OPTIONAL= tokenizer.getSpecialTokenId("<|eos|>");
-
-     if(!EOS_TOKEN_ID_OPTIONAL.has_value())
-     {
-         throw std::invalid_argument("EOS Token ID is not there in the tokenizer");
-     }
-     //get the actual uint32_t token id by dereferencing the optional 
-     const uint32_t EOS_TOKEN_ID = *EOS_TOKEN_ID_OPTIONAL;
-
-     if(!(VOCAB_SIZE>0))
-     {
-         throw std::invalid_argument("Vocab size is zero");
-     }
-
-     if(!(EOS_TOKEN_ID<VOCAB_SIZE))
-     {
-         throw std::invalid_argument("EOS token id is greater than vocab size");
-     }
-     
-     std::string tokenizer_FingerPrint= tokenizer.fingerprint();
-
-     //validate the tokenizer footprint
-     if(!DataSetManifest::isValid_SHA_256_Hex(tokenizer_FingerPrint))
-     {
-         throw std::invalid_argument("The tokenizer fingerprint is not valid");
-     }
-
-     const size_t BYTES_PER_TOKEN= config.tokenDtype=="uint16"? 2 : 4;
-
-     if(config.tokenDtype=="uint16")
-     {
-         if(!(VOCAB_SIZE<= UINT16_MAX ))
-         {
-             throw std::invalid_argument("vocab size is not within selected uint16 range");
-         }
-     }
-     else if(config.tokenDtype=="uint32")
-     {
-         if(!(VOCAB_SIZE<= UINT32_MAX))
-         {
-             throw std::invalid_argument("vocab size is not within selected uint32 range");
-         }
-     }
-
-
-     //construct the manifest path via the config provided
-     const std::filesystem::path MANIFEST_PATH = config.outputDir /  config.manifestFilename;
-
-     //construct the shard dir via the config provided
-     const std::filesystem::path SHARD_DIR = config.shardsSubdir.empty() ? 
-                                             config.outputDir : config.outputDir / config.shardsSubdir;
-
-     //if overwritting the file is disabled then we need to check if manifest path exists already
-     //or if the shards_dir contain any shard files                          
-     if(!config.overwriteOutput)
-     {
-         if(std::filesystem::exists(MANIFEST_PATH))
-         {
-             throw std::invalid_argument
-                 ("MANIFEST PATH exists already provide different argument or enable overwrite");
-         }
-
-         std::error_code ec;
-         if(std::filesystem::exists(SHARD_DIR,ec) 
-             && std::filesystem::is_directory(SHARD_DIR, ec))
-         {
-             for (const auto& entry : std::filesystem::directory_iterator(SHARD_DIR, ec)) 
-             {
-                 // Check if it's a regular file and matches the ".bin" extension
-                 if (entry.is_regular_file(ec) && entry.path().extension() == ".bin") 
-                 {
-                     throw std::invalid_argument
-                         ("SHARD FILES existing in dir exists provide different argument or enable overwrite");
-                 }
-             }
-
-         }
-     }
-     else 
-     {
-         std::error_code ec;
-         if(std::filesystem::exists(SHARD_DIR,ec)
-             && std::filesystem::is_directory(SHARD_DIR, ec))
-         {
-             for(const auto& entry: 
-                     std::filesystem::directory_iterator(SHARD_DIR,ec))
-             {
-                 if(entry.is_regular_file(ec) && 
-                     (entry.path().extension()==".bin"  || entry.path().extension()==".tmp"))
-                 {
-                     try 
-                     {
-                         std::filesystem::remove(entry.path(), ec);
-                     } 
-                     catch (const std::exception& e) 
-                     {
-                         std::cerr<<e.what()<<"\n";
-                     }
-                 }
-             }
-         }
-         std::filesystem::create_directories(config.outputDir);
-         std::filesystem::create_directories(config.shardsSubdir);
-     }
-
-     // -------------------------------------------------------------------------
-     // 3. Discover, deduplicate, filter, and deterministically sort input files
-     // -------------------------------------------------------------------------
-     // - Initialize an empty list of input file paths.
-     // - For each entry in config.inputs:
-     //     - Verify it exists (check error_code).
-     //     - If regular file: add normalized path to the list.
-     //     - If directory: iterate (recursive_directory_iterator if config.recursive,
-     //       else directory_iterator) and add every regular file.
-     //     - Otherwise: fail loudly.
-     // - Sort lexicographically and erase duplicates (std::sort + std::unique) so
-     //   passing both a dir and a file inside it never duplicates data, and shard
-     //   order stays reproducible across filesystems.
-     // - Filter by lowercase file extension (.txt, .jsonl, .parquet, etc.):
-     //     - If unsupported and !config.skipUnknownExtensions -> throw.
-     //     - If unsupported and config.skipUnknownExtensions  -> ++stats.filesSkipped.
-     // - If the final list of supported files is empty -> throw.
-      
-     std::unordered_map<std::string, std::vector<std::filesystem::path>> groupedFiles;
-     getGroupedFileSet(groupedFiles, config.inputs);     
-
-   
-
-     // -------------------------------------------------------------------------
-     // 7. Stream every input file through its matching reader
-     // -------------------------------------------------------------------------
-     // - For each filePath in sortedFiles:
-     //     - Dispatch by lowercase extension to construct
-     //       std::unique_ptr<DataSetReader::Reader> (Text / Jsonl / Parquet).
-     //     - Track bool currentDocHasTokens = false;  // Reset per file!
-     //
-     //     - while (reader->next(doc)):
-     //         - stats.recordsRead  += 1;
-     //         - stats.rawBytesRead += doc.text.size();
-     //
-     //         - docTokens.clear();
-     //         - Call tokenizer.encodeOrdinary(doc.text, docTokens)
-     //           (MUST be ordinary encoding so literal "<|endoftext|>" in scraped
-     //            text or code is never interpreted as a control token).
-     //
-     //         - If !docTokens.empty():
-     //             - Validate each ID < vocabSize (and <= UINT16_MAX if "uint16").
-     //             - stats.contentTokens += docTokens.size();
-     //             - appendTokens(docTokens);
-     //             - currentDocHasTokens = true;
-     //
-     //         - If doc.endOfDocument:
-     //             - If currentDocHasTokens:
-     //                 - appendTokens(single-element span containing eosTokenId);
-     //                   (Going through appendTokens ensures EOS rolls into token 0
-     //                    of the next shard if the current shard just hit full!)
-     //                 - stats.eosTokensAdded += 1;
-     //                 - stats.docsCompleted  += 1;
-     //             - Else:
-     //                 - stats.docsSkippedEmpty += 1;
-     //                   (Avoids emitting bare or consecutive [EOS, EOS] tokens.)
-     //             - currentDocHasTokens = false;
-     //
-     //     - After reader->next(doc) returns false (EOF on this file):
-     //         - Check if (currentDocHasTokens):
-     //             - Throw a runtime error (reader broke its contract by ending a
-     //               file without emitting endOfDocument = true on the last chunk).
-     //         - Pull reader->stats():
-     //             - stats.skippedInvalid   += rStats.skippedInvalid;
-     //             - stats.docsSkippedEmpty += rStats.skippedEmpty;
-     //               (Only if your reader counts skipped whitespace-only records
-     //                internally before returning; otherwise avoid double-counting.)
-     //         - stats.filesProcessed += 1;
-
-     //we have the files grouped by their extensions
-     for(const auto& filePairs: groupedFiles)
-     {
-         std::string type= filePairs.first;
-         std::vector<std::filesystem::path>& filePaths= groupedFiles[type];
-
-         for(const auto& path:filePaths)
-         {
-             std::unique_ptr<DataSetReader::Reader> reader=getReader(type, path);
-
-             
-         }
-
-         
-     }
-
-
-    // -------------------------------------------------------------------------
-    // 8. Final shard flush, invariant checks, and atomic manifest commit
-    // -------------------------------------------------------------------------
-    // - Call flushShard() to write the trailing partial shard (if non-empty).
-    // - If manifest.shards.empty() || manifest.total_tokens == 0:
-    //     - Throw (do not write an empty/invalid manifest).
-    // - Assert / throw on internal accounting mismatch:
-    //     - stats.contentTokens + stats.eosTokensAdded == stats.totalTokensWritten
-    //     - manifest.total_tokens == stats.totalTokensWritten
-    //     - stats.shardsWritten == manifest.shards.size()
-    // - Call manifest.save(manifestPath) LAST (runs validate() + atomic rename).
-    //   Because the manifest is committed only after every shard succeeds, a
-    //   crash mid-run never leaves behind a manifest pointing to missing shards.
-    // - Return Result{ std::move(manifest), std::move(manifestPath), stats }.
-}
-
-
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <iomanip>
+#include <limits>
+#include <optional>
+#include <span>
+#include <sstream>
+#include <stack>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <unordered_set>
+#include <vector>
 
 namespace
 {
-      // -------------------------------------------------------------------------
-     // 4. Initialize manifest metadata, counters, and reusable buffers
-     // -------------------------------------------------------------------------
-     // - Construct DataSetManifest::Manifest and populate:
-     //     format_version = 1 (or your manifest version constant)
-     //     dataset_id     = config.datasetId
-     //     split          = config.split
-     //     tokenizer_hash = tokenizerFingerprint
-     //     token_dtype    = config.tokenDtype
-     //     eos_token_id   = eosTokenId
-     //     total_tokens   = 0
-     // - Create Stats stats{};
-     // - Create uint32_t nextShardId = 0;
-     // - Reuse these buffers across the whole run (flat RAM, minimal allocs):
-     //     DataSetReader::Document doc;
-     //     std::vector<uint32_t> docTokens;   // Cleared/reused every record
-     //     std::vector<uint32_t> shardBuffer; // Capped at config.maxTokensPerShard
-     //     (Note: reserve shardBuffer up to maxTokensPerShard once, OR cap the
-     //      initial reserve if maxTokensPerShard could be set unreasonably large.)
-     // - Decode tokenizerFingerprint hex -> 32-byte array once (for TokenShardHeader).
+     constexpr uint32_t kShardHeaderVersion = 1;
+     // Cap initial shard buffer reservation (~64 MiB for uint32_t) so a typo in
+     // maxTokensPerShard does not OOM before reading starts.
+     constexpr uint64_t kMaxInitialReserveTokens = 16'777'216;
+
+     std::string toLowerAscii(std::string_view input)
+     {
+         std::string out;
+         out.reserve(input.size());
+         for (const char ch : input)
+         {
+             out.push_back(static_cast<char>(
+                 std::tolower(static_cast<unsigned char>(ch))));
+         }
+         return out;
+     }
+
+     bool isSupportedExtension(std::string_view lowerExt) noexcept
+     {
+         return lowerExt == ".txt" || lowerExt == ".jsonl" || lowerExt == ".parquet";
+     }
+
+     uint64_t checkedAdd(uint64_t a, uint64_t b, const char* context)
+     {
+         if (b > std::numeric_limits<uint64_t>::max() - a)
+         {
+             throw std::overflow_error(context);
+         }
+         return a + b;
+     }
+
+     std::string formatShardFilename(uint32_t shardId)
+     {
+         std::ostringstream oss;
+         oss << "shard_" << std::setw(5) << std::setfill('0') << shardId << ".bin";
+         return oss.str();
+     }
+
+     // Computes the exact SHA-256 digest over raw payload bytes via OpenSSL.
+     std::array<uint8_t, 32> computeSha256Bytes(std::span<const std::byte> data)
+     {
+         std::array<uint8_t, 32> digest{};
+         unsigned int digestLen = 0;
+
+         const int ok = EVP_Digest(
+             data.empty() ? nullptr : data.data(),
+             data.size(),
+             digest.data(),
+             &digestLen,
+             EVP_sha256(),
+             nullptr);
+
+         if (ok != 1 || digestLen != digest.size())
+         {
+             throw std::runtime_error("OpenSSL EVP_Digest(EVP_sha256) failed");
+         }
+         return digest;
+     }
+
      struct RunState
      {
          DataSetManifest::Manifest manifest;
@@ -359,6 +98,7 @@ namespace
          uint64_t maxTokensPerShard = 0;
          uint32_t bytesPerToken = 0;
          uint32_t eosTokenId = 0;
+         std::size_t vocabSize = 0;
          uint64_t nextShardId = 0; // uint64_t avoids wraparound at UINT32_MAX
          std::array<uint8_t, 32> tokenizerSha256{};
 
@@ -370,10 +110,11 @@ namespace
      };
 
      RunState initRunState(const DataSetPreprocessor::Config& config,
-                          const std::array<uint8_t, 32>& tokenizerSha256,
-                          uint32_t eosTokenId,
-                          uint32_t bytesPerToken,
-                          const std::filesystem::path& shardsDir)
+                           const std::array<uint8_t, 32>& tokenizerSha256,
+                           std::size_t vocabSize,
+                           uint32_t eosTokenId,
+                           uint32_t bytesPerToken,
+                           const std::filesystem::path& shardsDir)
      {
          if (config.maxTokensPerShard == 0)
          {
@@ -422,11 +163,9 @@ namespace
          state.maxTokensPerShard = config.maxTokensPerShard;
          state.bytesPerToken     = bytesPerToken;
          state.eosTokenId        = eosTokenId;
+         state.vocabSize         = vocabSize;
          state.tokenizerSha256   = tokenizerSha256;
 
-         // Cap initial reservation (~64 MiB for uint32_t) so a typo in
-         // maxTokensPerShard does not OOM before reading starts.
-         constexpr uint64_t kMaxInitialReserveTokens = 16'777'216;
          const auto reserveCount = static_cast<std::size_t>(
              std::min<uint64_t>(config.maxTokensPerShard, kMaxInitialReserveTokens));
 
@@ -439,54 +178,6 @@ namespace
 
          return state;
      }
-
-     constexpr uint32_t kShardHeaderVersion = 1;
-
-     uint64_t checkedAdd(uint64_t a, uint64_t b, const char* context)
-     {
-         if (b > std::numeric_limits<uint64_t>::max() - a)
-         {
-             throw std::overflow_error(context);
-         }
-         return a + b;
-     }
-
-     std::string formatShardFilename(uint32_t shardId)
-     {
-         std::ostringstream oss;
-         oss << "shard_" << std::setw(5) << std::setfill('0') << shardId << ".bin";
-         return oss.str();
-     }
-
-      // -------------------------------------------------------------------------
-     // 5. Define local helper: flushShard()
-     // -------------------------------------------------------------------------
-     // - If shardBuffer.empty(): return immediately (no-op).
-     // - Format filename deterministically (e.g., zero-padded "shard_00000.bin").
-     // - Build:
-     //     diskPath        = shardsDir / filename
-     //     manifestRelPath = (config.shardsSubdir / filename).generic_string()
-     //       (generic_string() forces '/' separators for manifest portability.)
-     // - Guard nextShardId against uint32_t overflow (before incrementing later).
-     // - Build the payload bytes according to tokenDtype:
-     //     - "uint32": write shardBuffer directly (4 bytes/token).
-     //     - "uint16": narrow each element into a reusable uint16_t buffer after
-     //       confirming value <= UINT16_MAX (2 bytes/token).
-     // - Fill TokenShardHeader:
-     //     magic, version, bytesPerToken, endianFlag,
-     //     shardIndex = nextShardId, tokenCount = shardBuffer.size(),
-     //     tokenizer_SHA256, payload_SHA256 (computed here or inside ShardWriter).
-     // - Write the shard via ShardWriter (ideally atomic .tmp -> rename).
-     // - Append DataSetManifest::ShardEntry{
-     //       id = nextShardId, path = manifestRelPath,
-     //       tokenCount = shardBuffer.size(), checkSum = payloadHex
-     //   } to manifest.shards.
-     // - Update (checking uint64_t overflow on sums):
-     //     manifest.total_tokens    += shardBuffer.size();
-     //     stats.totalTokensWritten += shardBuffer.size();
-     //     stats.shardsWritten      += 1;
-     // - Increment nextShardId.
-     // - shardBuffer.clear(); // Keeps heap capacity for the next shard!
 
      void flushShard(RunState& state)
      {
@@ -524,24 +215,22 @@ namespace
          if (state.bytesPerToken == 4)
          {
              const std::span<const uint32_t> tokens(state.shardBuffer);
-             // Replace with your existing SHA-256 function (must hash the exact uint32 bytes).
-             //payloadSha256 = computeSha256Bytes(std::as_bytes(tokens));
- 
+             payloadSha256 = computeSha256Bytes(std::as_bytes(tokens));
+
              const TokenShardHeader header = makeTokenShardHeader(
                  kShardHeaderVersion, shardId, 4, tokenCount,
                  state.tokenizerSha256, payloadSha256);
- 
+
              wrote = ShardWriter::createShardFile_32(diskPathStr, header, tokens);
          }
          else if (state.bytesPerToken == 2)
          {
              state.uint16Scratch.clear();
              ShardWriter::packToUint16Into(state.shardBuffer, state.uint16Scratch);
- 
+
              const std::span<const uint16_t> tokens(state.uint16Scratch);
-             // Replace with your existing SHA-256 function (must hash the exact uint16 bytes).
-             //payloadSha256 = computeSha256Bytes(std::as_bytes(tokens));
- 
+             payloadSha256 = computeSha256Bytes(std::as_bytes(tokens));
+
              const TokenShardHeader header = makeTokenShardHeader(
                  kShardHeaderVersion, shardId, 2, tokenCount,
                  state.tokenizerSha256, payloadSha256);
@@ -574,23 +263,451 @@ namespace
          state.shardBuffer.clear(); // Keeps heap capacity for the next shard.
      }
 
+     // Appends tokens into shardBuffer, flushing whenever maxTokensPerShard is reached.
+     // Handles inputs that straddle shard boundaries or exceed maxTokensPerShard.
+     void appendTokens(RunState& state, std::span<const uint32_t> tokens)
+     {
+         std::size_t offset = 0;
+         while (offset < tokens.size())
+         {
+             const uint64_t remaining =
+                 state.maxTokensPerShard - static_cast<uint64_t>(state.shardBuffer.size());
+             const std::size_t toCopy = static_cast<std::size_t>(
+                 std::min<uint64_t>(tokens.size() - offset, remaining));
 
+             const auto begin = tokens.begin() + static_cast<std::ptrdiff_t>(offset);
+             const auto end = begin + static_cast<std::ptrdiff_t>(toCopy);
+             state.shardBuffer.insert(state.shardBuffer.end(), begin, end);
+             offset += toCopy;
 
-      // -------------------------------------------------------------------------
-     // 6. Define local helper: appendTokens(span of uint32_t tokens)
-     // -------------------------------------------------------------------------
-     // - For exact-token sharding (a single doc/chunk may exceed maxTokensPerShard
-     //   or straddle a shard boundary, so use a while-loop, NOT a single if):
-     //     offset = 0
-     //     while (offset < tokens.size()):
-     //         remaining = config.maxTokensPerShard - shardBuffer.size()
-     //         toCopy    = std::min(tokens.size() - offset, remaining)
-     //         append tokens[offset .. offset + toCopy) into shardBuffer
-     //         offset += toCopy
-     //         if (shardBuffer.size() == config.maxTokensPerShard):
-     //             flushShard()
-     // - (Note: if you ever switch to document-aligned sharding instead, you
-     //    would flush before starting a doc that wouldn't fit rather than slicing.)
+             if (static_cast<uint64_t>(state.shardBuffer.size()) == state.maxTokensPerShard)
+             {
+                 flushShard(state);
+             }
+         }
+     }
 
+     void validateTokenIds(const RunState& state, std::span<const uint32_t> tokens)
+     {
+         for (const uint32_t id : tokens)
+         {
+             if (static_cast<std::size_t>(id) >= state.vocabSize)
+             {
+                 throw std::runtime_error(
+                     "Tokenizer produced out-of-range token ID " + std::to_string(id) +
+                     " for vocab size " + std::to_string(state.vocabSize));
+             }
+             if (state.bytesPerToken == 2 &&
+                 id > static_cast<uint32_t>(std::numeric_limits<uint16_t>::max()))
+             {
+                 throw std::out_of_range(
+                     "Tokenizer produced token ID " + std::to_string(id) +
+                     " exceeding uint16 range (65535)");
+             }
+         }
+     }
 } // anonymous namespace
 
+void DataSetPreprocessor::validateConfig(const Config& config)
+{
+     if (config.inputs.empty())
+     {
+         throw std::invalid_argument("DataSetPreprocessor inputs cannot be empty");
+     }
+     if (config.outputDir.empty())
+     {
+         throw std::invalid_argument("DataSetPreprocessor outputDir cannot be empty");
+     }
+     if (config.manifestFilename.empty() || !config.manifestFilename.has_filename())
+     {
+         throw std::invalid_argument("DataSetPreprocessor manifestFilename must be a valid filename");
+     }
+     if (config.manifestFilename.has_parent_path())
+     {
+         throw std::invalid_argument("DataSetPreprocessor manifestFilename must not contain directories");
+     }
+     if (DataSetReader::isWhitespaceOnly(config.datasetId))
+     {
+         throw std::invalid_argument("DataSetPreprocessor datasetId cannot be empty");
+     }
+     if (config.split != "train" && config.split != "val" && config.split != "test")
+     {
+         throw std::invalid_argument("DataSetPreprocessor split must be 'train', 'val', or 'test'");
+     }
+     if (config.tokenDtype != "uint16" && config.tokenDtype != "uint32")
+     {
+         throw std::invalid_argument("DataSetPreprocessor tokenDtype must be 'uint16' or 'uint32'");
+     }
+     if (config.eosToken.empty())
+     {
+         throw std::invalid_argument("DataSetPreprocessor eosToken cannot be empty");
+     }
+     if (config.maxTokensPerShard == 0)
+     {
+         throw std::invalid_argument("DataSetPreprocessor maxTokensPerShard must be positive");
+     }
+     if (config.textChunkBytes < 4u)
+     {
+         throw std::invalid_argument("DataSetPreprocessor textChunkBytes must be at least 4 bytes");
+     }
+     if (config.maxDocumentBytes == 0u)
+     {
+         throw std::invalid_argument("DataSetPreprocessor maxDocumentBytes must be positive");
+     }
+     if (!config.shardsSubdir.empty() && config.shardsSubdir.is_absolute())
+     {
+         throw std::invalid_argument("DataSetPreprocessor shardsSubdir must be a relative path");
+     }
+}
+
+
+//stack based directory traversal, to discover all the input files in the dataset
+std::vector<std::filesystem::path> DataSetPreprocessor::discoverInputFiles(
+     const Config& config, Stats& stats)
+{
+     std::vector<std::filesystem::path> discovered;
+     std::unordered_set<std::filesystem::path> seen;
+
+     auto addCandidate = [&](const std::filesystem::path& rawPath) {
+         std::error_code ec;
+         const std::filesystem::path normalized =
+             std::filesystem::weakly_canonical(rawPath, ec);
+         const std::filesystem::path& key = ec ? rawPath : normalized;
+         if (!seen.insert(key).second)
+         {
+             return;
+         }
+
+         const std::string lowerExt = toLowerAscii(key.extension().string());
+         if (!isSupportedExtension(lowerExt))
+         {
+             if (!config.skipUnknownExtensions)
+             {
+                 throw std::invalid_argument(
+                     "Unsupported input file extension: " + key.string());
+             }
+             ++stats.filesSkipped;
+             return;
+         }
+
+         discovered.push_back(key);
+     };
+
+     //file system is a hierarchy tree. So for every level, we may have a new directory
+     //that has new files in it. Since dataset is large, stack is used to prevent recursive
+     //overhead
+
+     for (const auto& entry : config.inputs)
+     {
+         std::error_code ec;
+         if (!std::filesystem::exists(entry, ec))
+         {
+             throw std::runtime_error("Input path does not exist: " + entry.string());
+         }
+         //for regular file we can simply add it to file list
+         if (std::filesystem::is_regular_file(entry, ec))
+         {
+             addCandidate(entry);
+         }
+         //for a single directory, we first traverse it and all the recursive sub directories
+         //inside it using a stack
+         else if (std::filesystem::is_directory(entry, ec))
+         {
+             //if this is a directory, push into stack, push current files into file
+             //list and if directory found then again push to same stack
+             std::stack<std::filesystem::path> dirStack;
+             dirStack.push(entry);
+
+             while (!dirStack.empty())
+             {
+                 const std::filesystem::path currDir = std::move(dirStack.top());
+                 dirStack.pop();
+
+                 std::error_code iterEc;
+                 for (const auto& item : std::filesystem::directory_iterator(currDir, iterEc))
+                 {
+                     std::error_code typeEc;
+                     if (item.is_directory(typeEc))
+                     {
+                         if (config.recursive)
+                         {
+                             dirStack.push(item.path());
+                         }
+                     }
+                     else if (item.is_regular_file(typeEc))
+                     {
+                         addCandidate(item.path());
+                     }
+                 }
+                 if (iterEc)
+                 {
+                     throw std::runtime_error(
+                         "Failed iterating directory '" + currDir.string() +
+                         "': " + iterEc.message());
+                 }
+             }
+         }
+         else
+         {
+             throw std::invalid_argument(
+                 "Input path is neither a regular file nor a directory: " + entry.string());
+         }
+     }
+
+     std::sort(discovered.begin(), discovered.end());
+
+     if (discovered.empty())
+     {
+         throw std::invalid_argument("No supported input files discovered");
+     }
+
+     return discovered;
+}
+
+//factory method for getting the reader class for the required type of file. Unique ptr
+//used here to prevent object slicing of derived reader classes
+std::unique_ptr<DataSetReader::Reader> DataSetPreprocessor::getReader(
+     const std::string& lowerExt,
+     const std::filesystem::path& path,
+     const Config& config)
+{
+     if (lowerExt == ".txt")
+     {
+         return std::make_unique<TextFileReader>(path.string(), config.textChunkBytes);
+     }
+     if (lowerExt == ".jsonl")
+     {
+         JsonlReaderConfig jsonlCfg = config.jsonlConfig;
+         jsonlCfg.chunkSize = config.textChunkBytes;
+         jsonlCfg.maxLineBytes = config.maxDocumentBytes;
+         jsonlCfg.skipInvalid = config.skipInvalidRecords;
+         return std::make_unique<JsonlReader>(path.string(), std::move(jsonlCfg));
+     }
+     if (lowerExt == ".parquet")
+     {
+         ParquetReaderConfig parquetCfg = config.parquetConfig;
+         parquetCfg.chunkSize = config.textChunkBytes;
+         parquetCfg.skipInvalid = config.skipInvalidRecords;
+         return std::make_unique<ParquetReader>(path.string(), std::move(parquetCfg));
+     }
+     throw std::invalid_argument("Unsupported reader extension: " + lowerExt);
+}
+
+//major run method containing the SHARD WRITING LOOP
+DataSetPreprocessor::Result DataSetPreprocessor::run(
+     const Config& config, const BPETokenizer& tokenizer)
+{
+     validateConfig(config);
+
+     // Validate tokenizer metadata and resolve EOS token ID.
+     const std::size_t vocabSize = tokenizer.getVocabSize();
+     if (vocabSize == 0)
+     {
+         throw std::invalid_argument("Vocab size is zero");
+     }
+
+     const std::optional<uint32_t> eosOpt = tokenizer.getSpecialTokenId(config.eosToken);
+     if (!eosOpt.has_value())
+     {
+         throw std::invalid_argument(
+             "EOS token '" + config.eosToken + "' is not registered in the tokenizer");
+     }
+     const uint32_t eosTokenId = *eosOpt;
+     if (static_cast<std::size_t>(eosTokenId) >= vocabSize)
+     {
+         throw std::invalid_argument("EOS token ID is out of range for vocab size");
+     }
+
+     const std::string tokenizerFingerprint = tokenizer.fingerprint();
+     if (!DataSetManifest::isValid_SHA_256_Hex(tokenizerFingerprint))
+     {
+         throw std::invalid_argument("Tokenizer fingerprint is not valid lowercase SHA-256 hex");
+     }
+     const std::array<uint8_t, 32> tokenizerSha256 = SHA_256_HexToBytes(tokenizerFingerprint);
+
+     const uint32_t bytesPerToken = (config.tokenDtype == "uint16") ? 2u : 4u;
+     if (bytesPerToken == 2u &&
+         vocabSize > static_cast<std::size_t>(std::numeric_limits<uint16_t>::max()) + 1u)
+     {
+         throw std::invalid_argument(
+             "Vocab size exceeds uint16 capacity (65536) for tokenDtype 'uint16'");
+     }
+
+     // Compute output paths and initialize/validate state & inputs before
+     // creating directories or removing existing shards (so bad inputs never
+     // clobber an existing finished dataset).
+     const std::filesystem::path manifestPath = config.outputDir / config.manifestFilename;
+     const std::filesystem::path shardDir =
+         config.shardsSubdir.empty() ? config.outputDir : (config.outputDir / config.shardsSubdir);
+
+     RunState state = initRunState(
+         config, tokenizerSha256, vocabSize, eosTokenId, bytesPerToken, shardDir);
+
+     //Deterministically discover, deduplicate, filter, and sort input files.
+     const std::vector<std::filesystem::path> sortedFiles =
+         discoverInputFiles(config, state.stats);
+
+     //Guard and clean output paths.
+     if (!config.overwriteOutput)
+     {
+         std::error_code ec;
+         if (std::filesystem::exists(manifestPath, ec))
+         {
+             throw std::invalid_argument(
+                 "Manifest path already exists (enable overwriteOutput to replace): " +
+                 manifestPath.string());
+         }
+         if (std::filesystem::exists(shardDir, ec) && std::filesystem::is_directory(shardDir, ec))
+         {
+             for (const auto& entry : std::filesystem::directory_iterator(shardDir, ec))
+             {
+                 std::error_code typeEc;
+                 if (entry.is_regular_file(typeEc) && entry.path().extension() == ".bin")
+                 {
+                     throw std::invalid_argument(
+                         "Existing shard files found in output directory "
+                         "(enable overwriteOutput to replace): " +
+                         shardDir.string());
+                 }
+             }
+             if (ec)
+             {
+                 throw std::runtime_error(
+                     "Failed inspecting shard directory '" + shardDir.string() +
+                     "': " + ec.message());
+             }
+         }
+     }
+     else
+     {
+         std::error_code ec;
+         if (std::filesystem::exists(shardDir, ec) && std::filesystem::is_directory(shardDir, ec))
+         {
+             for (const auto& entry : std::filesystem::directory_iterator(shardDir, ec))
+             {
+                 std::error_code typeEc;
+                 if (entry.is_regular_file(typeEc) &&
+                     (entry.path().extension() == ".bin" ||
+                      entry.path().extension() == ".tmp"))
+                 {
+                     std::error_code rmEc;
+                     std::filesystem::remove(entry.path(), rmEc);
+                     if (rmEc)
+                     {
+                         throw std::runtime_error(
+                             "Failed removing existing file '" + entry.path().string() +
+                             "': " + rmEc.message());
+                     }
+                 }
+             }
+             if (ec)
+             {
+                 throw std::runtime_error(
+                     "Failed cleaning shard directory '" + shardDir.string() +
+                     "': " + ec.message());
+             }
+         }
+     }
+
+     std::filesystem::create_directories(config.outputDir);
+     std::filesystem::create_directories(shardDir);
+
+     //Stream every file through its reader into bounded token shards.
+     const std::array<uint32_t, 1> eosSpanArr{eosTokenId};
+     const std::span<const uint32_t> eosSpan(eosSpanArr);
+
+     //MAJOR SHARD CREATION LOOP THAT TOKENIZES DATASET FILES AND CREATES SHARDS FOR TRAINING
+     for (const auto& path : sortedFiles)
+     {
+         const std::string lowerExt = toLowerAscii(path.extension().string());
+         std::unique_ptr<DataSetReader::Reader> reader = getReader(lowerExt, path, config);
+
+         bool currentDocHasTokens = false;
+
+         while (reader->next(state.doc))
+         {
+             ++state.stats.recordsRead;
+             state.stats.rawBytesRead += state.doc.text.size();
+
+             state.docTokens.clear();
+             tokenizer.encodeOrdinaryInto(state.doc.text, state.docTokens);
+
+             if (!state.docTokens.empty())
+             {
+                 validateTokenIds(state, state.docTokens);
+                 state.stats.contentTokens = checkedAdd(
+                     state.stats.contentTokens,
+                     static_cast<uint64_t>(state.docTokens.size()),
+                     "stats contentTokens overflow");
+                 appendTokens(state, state.docTokens);
+                 currentDocHasTokens = true;
+             }
+
+             if (state.doc.endOfDocument)
+             {
+                 if (currentDocHasTokens)
+                 {
+                     appendTokens(state, eosSpan);
+                     ++state.stats.eosTokensAdded;
+                     ++state.stats.docsCompleted;
+                 }
+                 else
+                 {
+                     ++state.stats.docsSkippedEmpty;
+                 }
+                 currentDocHasTokens = false;
+             }
+         }
+
+         if (currentDocHasTokens)
+         {
+             throw std::runtime_error(
+                 "Reader ended file midway through a document without endOfDocument=true: " +
+                 path.string());
+         }
+
+         const DataSetReader::ReaderStats& rStats = reader->stats();
+         state.stats.skippedInvalid += rStats.skippedInvalid;
+         state.stats.docsSkippedEmpty += rStats.skippedEmpty;
+
+         if (lowerExt == ".parquet")
+         {
+             const auto& pf = static_cast<const ParquetReader&>(*reader).filterStats();
+             state.stats.parquetFilters.rowGroupsTotal += pf.rowGroupsTotal;
+             state.stats.parquetFilters.rowGroupsSkipped += pf.rowGroupsSkipped;
+             state.stats.parquetFilters.rowsScanned += pf.rowsScanned;
+             state.stats.parquetFilters.filteredByScore += pf.filteredByScore;
+             state.stats.parquetFilters.filteredByLanguage += pf.filteredByLanguage;
+             state.stats.parquetFilters.filteredByLength += pf.filteredByLength;
+         }
+
+         ++state.stats.filesProcessed;
+     }
+
+     // Final shard flush, accounting invariant checks, and atomic manifest commit.
+     flushShard(state);
+
+     if (state.manifest.shards.empty() || state.manifest.total_tokens == 0)
+     {
+         throw std::runtime_error("Preprocessing produced zero tokens; manifest was not written");
+     }
+
+     const uint64_t expectedTotal = checkedAdd(
+         state.stats.contentTokens,
+         state.stats.eosTokensAdded,
+         "stats contentTokens + eosTokensAdded overflow");
+     if (expectedTotal != state.stats.totalTokensWritten ||
+         state.manifest.total_tokens != state.stats.totalTokensWritten ||
+         state.stats.shardsWritten != state.manifest.shards.size())
+     {
+         throw std::runtime_error("DataSetPreprocessor internal token/shard accounting mismatch");
+     }
+
+     state.manifest.save(manifestPath);
+
+     return Result{
+         std::move(state.manifest),
+         manifestPath,
+         state.stats
+     };
+}

@@ -11,8 +11,6 @@
 #include <filesystem>
 #include <memory>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 class BPETokenizer;
@@ -115,45 +113,23 @@ class DataSetPreprocessor
          Stats stats;
      };
 
+     // Validates config fields eagerly (throws std::invalid_argument on bad values).
+     static void validateConfig(const Config& config);
+
      // Executes the streaming pipeline:
      // resolve EOS & validate vocab/dtype -> discover & sort files ->
      // pick reader by extension -> encodeOrdinaryInto (reusing buffer) ->
      // append EOS once per non-empty logical document -> flush shards via
      // ShardWriter -> save manifest.json.
-     Result run(const Config& config, const BPETokenizer& tokenizer);
+     static Result run(const Config& config, const BPETokenizer& tokenizer);
 
      private:
 
-     // Validates config fields eagerly (throws std::invalid_argument on bad values).
-     void validateConfig(const Config& config);
+     static std::vector<std::filesystem::path> discoverInputFiles(
+         const Config& config, Stats& stats);
 
-     void addFilePaths(std::vector<std::filesystem::path>& filePaths, 
-             const std::vector<std::filesystem::path>&input);
-
-     void getGroupedFileSet(
-             std::unordered_map<std::string, std::vector<std::filesystem::path>> groupedFiles,
-             const std::vector<std::filesystem::path>&input);
-
-     void validateConfig_And_Tokenizer_MetaData();
-
-     std::unique_ptr<DataSetReader::Reader> getReader(const std::string& type, 
-         const std::filesystem::path& path)
-     {
-         if(type=="txt")
-         {
-             return std::make_unique<TextFileReader>(path);
-         }
-         else if(type=="parquet")
-         {
-             return std::make_unique<ParquetReader>(path);
-         }
-         else if(type=="jsonl")
-         {
-             return std::make_unique<JsonlReader>(path);
-         }
-         else 
-         {
-             return nullptr;
-         }
-     }
+     static std::unique_ptr<DataSetReader::Reader> getReader(
+         const std::string& lowerExt,
+         const std::filesystem::path& path,
+         const Config& config);
 };
